@@ -13,7 +13,7 @@ Asosiy bot: `smart_money_futures_ai.py`. Hozirgi asosiy joy — **Oracle Cloud b
 | `TELEGRAM_TOKEN` | ✅ | @BotFather bergan token |
 | `CHAT_ID` | ✅ | Sizning Telegram chat ID'ingiz (raqam). Bot buyruqlarni **faqat shu chatdan** qabul qiladi |
 | `GEMINI_API_KEYS` | ✅* | Bepul Gemini kalit(lar)i, vergul bilan (aistudio.google.com/apikey). Har biri alohida loyihadan bo'lsa, limit ko'payadi |
-| `GEMINI_MODEL` | — | Standart: `gemini-2.5-flash` |
+| `GEMINI_MODEL` | — | Standart: `gemini-3.1-flash-lite` |
 | `CLAUDE_API_KEY` | — | *Gemini kaliti bo'lmasa ishlatiladi (pullik, oyiga ~35–45$) |
 | `BINANCE_API_KEY` / `BINANCE_API_SECRET` | — | Kerak emas: narxlar ochiq. Berilsa, haqiqiy balansdan 25% hisoblanadi (faqat **Read** ruxsati!) |
 | `PAPER_BALANCE` | — | Binance kaliti bo'lmasa virtual balans (standart `100`, har savdoga 25% = $25) |

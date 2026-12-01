@@ -26,7 +26,7 @@ CLAUDE_API_KEY = os.environ.get('CLAUDE_API_KEY')
 # Bepul AI: Google Gemini. Bir nechta kalitni vergul bilan berish mumkin — birining limiti tugasa keyingisiga o'tadi.
 # Gemini kaliti bo'lmasa, Claude (pullik) ishlatiladi.
 GEMINI_API_KEYS = [k.strip() for k in (os.environ.get('GEMINI_API_KEYS') or os.environ.get('GEMINI_API_KEY') or '').split(',') if k.strip()]
-GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash')
+GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
 AI_PROVIDER = 'gemini' if GEMINI_API_KEYS else 'claude'
 AI_NAME = 'Gemini' if AI_PROVIDER == 'gemini' else 'Claude'
 
