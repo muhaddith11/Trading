@@ -1,87 +1,92 @@
 # 🚀 RAILWAY'DA O'RNATISH QOLLANMASI
 
-## 1️⃣ GITHUB'NI YANGILASH
+Asosiy bot: `smart_money_futures_ai.py` (Procfile: `worker: python smart_money_futures_ai.py`).
 
-```bash
-git clone https://github.com/muhaddith11/Trading.git
-cd Trading
+> ⚠️ **Hech qachon** API kalit, token yoki secret qiymatlarini bu faylga yoki repoga yozmang.
+> Ular faqat Railway → Variables'da (yoki mahalliy `.env` faylida, u `.gitignore`da) turadi.
 
-# Yangi fayllarni copy qilish
-# (main.py, requirements.txt, Procfile)
+## 1️⃣ RAILWAY VARIABLES
 
-git add .
-git commit -m "Fix: Environment variables va error handling"
-git push origin main
-```
+Railway Dashboard → Variables:
 
-## 2️⃣ RAILWAY'DA VARIABLES'NI TEKSHIRISH
+| Nomi | Majburiy | Izoh |
+|---|---|---|
+| `BINANCE_API_KEY` | ✅ | Binance API key (faqat **Read** ruxsati yetadi — bot order yubormaydi; IP cheklovi qo'ying, Withdraw hech qachon yoqilmasin) |
+| `BINANCE_API_SECRET` | ✅ | Nomi aynan shunday, `BINANCE_SECRET_KEY` emas |
+| `TELEGRAM_TOKEN` | ✅ | @BotFather bergan token |
+| `CHAT_ID` | ✅ | Sizning Telegram chat ID'ingiz (raqam). Bot buyruqlarni **faqat shu chatdan** qabul qiladi |
+| `CLAUDE_API_KEY` | ✅ | console.anthropic.com dan |
+| `ANALYSIS_INTERVAL_MIN` | — | Tahlillar orasidagi daqiqa (standart: `120`) |
+| `MAX_CLAUDE_CALLS_PER_DAY` | — | Kunlik Claude chaqiruvlari chegarasi (standart: `300`) |
+| `JOURNAL_PATH` | — | Jurnal fayli yo'li. Odatda kerak emas: Volume ulansa, bot o'zi `<volume>/signals.csv` ga yozadi |
 
-Railway Dashboard → Variables → Quyidagilarni tekshiring:
+## 2️⃣ DEPLOY
 
-```
-✅ BINANCE_API_KEY = Nq8PwpdP1acE6H47x3Ifefefufb4hkJ48irkUUJHkaZcw0B4ug40w...
-✅ BINANCE_API_SECRET = XOJniGKUQdpSh9uaJ0VTGCF83KJFyR5M55gh1Ap70gks0ImPwmV...
-✅ TELEGRAM_TOKEN = 8536471932:AAEA-pZdzimARzx9JrQN_2UL3H2uB22u_DQ
-✅ CHAT_ID = 8042807902
-```
+GitHub'ga push qilingach Railway o'zi deploy qiladi, yoki Railway → Deployments → "Redeploy".
 
-⚠️ MUHIM: Variable nomi `BINANCE_API_SECRET` bo'lishi kerak, `BINANCE_SECRET_KEY` EMAS!
+## 3️⃣ LOGS
 
-## 3️⃣ DEPLOYMENT'NI QAYTA ISHGA TUSHIRISH
-
-Railway Dashboard → Deployments → "Redeploy" knopkasini bosing
-
-## 4️⃣ LOGS'NI TEKSHIRISH
-
-Railway → Logs → Quyidagilarni qidiring:
+Railway → Logs:
 
 ```
-✅ "Trading bot ishga tushdi..." - BOT ISHLAYAPTI
-❌ "Environment variables to'liq emas" - VARIABLES XATOSI
+✅ "Smart Money AI Futures Agent ishga tushdi!"  - BOT ISHLAYAPTI
+❌ "Environment variables to'liq emas"           - VARIABLES XATOSI
 ❌ "Service unavailable from a restricted location" - BINANCE GEOGRAPHY XATOSI
 ```
 
-## 5️⃣ AGAR HALI XATO BO'LSA
-
-### Binance Geographic Restriction Muammosi:
-- Uzbekistan'dan Binance'ga ulanib bo'lmaydi
-- YECHIM: VPN ishlatish yoki boshqa crypto exchange'dan foydalanish
-
-### Telegram Xatosi:
-- Token to'g'rimi? Bot @BotFather orqali yaratildi mi?
-- Chat ID to'g'rimi? (raqam bo'lishi kerak)
-
-### Python Versiyasi:
-- Railway avtomatik Python 3.11/3.12 ishlatadi (OK)
-
----
+### Binance "restricted location"
+Binance AQSh va ba'zi davlatlardan ulanishni bloklaydi. Railway → Settings → Region'ni
+**EU** yoki **Asia (Singapore)** qiling.
 
 ## 📝 QANDAY ISHLAYDI?
 
-Bot har 1 soatda:
-1. BTC narxini Binance'dan oladi
-2. Oxirgi 14 soatning ma'lumotini tahlil qiladi
-3. Signal yuboradi (SOTISH / SOTIB OLISH)
-4. Telegram'ga xabar yuboradi
+1. Bo'sh slot bo'lsa (max 2 pozitsiya), har `ANALYSIS_INTERVAL_MIN` daqiqada (pozitsiya yopilganda — darhol)
+   Binance Futures'dagi eng volatil 20 ta USDT juftligini oladi.
+2. Har biri uchun 15m / 1h / 4h RSI, hajm va narx o'zgarishini Claude'ga yuboradi.
+3. Claude LONG/SHORT bersa va ishonch ≥ 75% bo'lsa — Telegram'ga signal yuboradi.
+   Entry hozirgi narx, SL −3% / TP +10% kodda hisoblanadi.
+4. Pozitsiyani har daqiqada 1 daqiqalik shamlar bo'yicha kuzatadi (qisqa sakrashlar ham o'tkazib yuborilmaydi)
+   va SL yoki TP'ga yetganda yopilganini xabar qiladi. Natija komissiya (0.05% + 0.05%) bilan hisoblanadi.
+5. Har bir signal va uning natijasi jurnalga (`signals.csv`) yoziladi — pastdagi "Claude sinovi"ga qarang.
 
-Xatolar avtomatik qayd qilinadi va Telegram'ga yuboriladi.
+⚠️ Bot **Binance'ga order yubormaydi** — bu signal/qog'ozda savdo boti. PnL hisob-kitob, haqiqiy pul emas.
 
----
+Telegram buyruqlari: `/hisobot`, `/jurnal`, `/status`, `/stats`, `/top`, `/stop`, `/help`.
+
+## 📒 CLAUDE SINOVI (JURNAL)
+
+Maqsad: Claude haqiqatan yaxshi signal beradimi — pulsiz tekshirish.
+
+Backtest (2026-yil may–oktabr, Binance futures) ko'rsatdiki, shu qoidalar bilan (SL 3% / TP 10%, eng volatil
+20 coin) **tasodifiy** tanlovda maqsad stopdan oldin **22.8%** hollarda uriladi, zarar qilmaslik uchun esa
+**23.8%** kerak. Ya'ni foyda faqat Claude tasodifiydan sezilarli yaxshi tanlasa chiqadi.
+
+- `/hisobot` — nechta savdo yopilgan, nechtasi yutgan, ulush va xulosa (kamida 100 ta yopilgan savdodan keyin).
+- `/jurnal` — barcha signallar faylini (`signals.csv`) yuboradi, Excel'da ochsa bo'ladi.
+- Har kuni 19:00 UTC (Toshkent 00:00) da kunlik hisobot bilan birga sinov holati va jurnal nusxasi keladi.
+
+### Jurnal yo'qolmasligi uchun: Railway Volume
+
+Railway'da oddiy fayllar har qayta ishga tushishda o'chadi. Jurnal saqlanib qolishi uchun:
+
+1. Railway → loyiha → servis ustida o'ng tugma (yoki `Ctrl/Cmd + K`) → **Add Volume** (yoki **+ New → Volume**).
+2. Mount path: `/data`.
+3. Redeploy. Bot ishga tushganda xabarida "Volume ulanmagan" ogohlantirishi **chiqmasa** — hammasi joyida.
+
+Volume ulanganda Railway `RAILWAY_VOLUME_MOUNT_PATH` ni o'zi qo'yadi va bot jurnalni `/data/signals.csv` ga
+yozadi. Bot qayta ishga tushsa, savdolar va ochiq pozitsiyalar shu fayldan tiklanadi, to'xtab turgan vaqtda
+SL/TP urilgan bo'lsa ham daqiqalik shamlardan topiladi.
 
 ## 🛠️ LOCALHOST'DA TEST QILISH
 
 ```bash
-# .env fayli yarating
-echo "BINANCE_API_KEY=your_key" > .env
-echo "BINANCE_API_SECRET=your_secret" >> .env
-echo "TELEGRAM_TOKEN=your_token" >> .env
-echo "CHAT_ID=your_chat_id" >> .env
+# .env fayli (git'ga tushmaydi) yoki shell'da export qiling
+export BINANCE_API_KEY=...
+export BINANCE_API_SECRET=...
+export TELEGRAM_TOKEN=...
+export CHAT_ID=...
+export CLAUDE_API_KEY=...
 
-# Requirements o'rnatish
 pip install -r requirements.txt
-
-# Bot'ni ishga tushirish
-python main.py
+python smart_money_futures_ai.py
 ```
-
-Savollaringiz bo'lsa, menga yozavering! 🚀
