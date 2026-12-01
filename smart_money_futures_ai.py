@@ -1,6 +1,7 @@
 import os
 import time
 import json
+import html
 import logging
 import requests
 import threading
@@ -28,6 +29,11 @@ CONFIDENCE_THRESHOLD = 75
 BALANCE_PERCENT = 0.25  # Har savdoga balansning 25%
 MAX_POSITIONS = 2       # Bir vaqtda max 2 ta ochiq pozitsiya
 
+# Claude xarajatini cheklash (Railway Variables orqali o'zgartirsa bo'ladi)
+ANALYSIS_INTERVAL_MIN = int(os.environ.get('ANALYSIS_INTERVAL_MIN', '120'))       # bo'sh slot bo'lsa ham, tahlillar orasida kamida shuncha daqiqa
+MAX_CLAUDE_CALLS_PER_DAY = int(os.environ.get('MAX_CLAUDE_CALLS_PER_DAY', '300'))  # kunlik Claude chaqiruvlari chegarasi (UTC kun)
+CREDIT_PAUSE_MIN = 60   # kredit tugasa, shuncha daqiqa Claude'ga murojaat qilinmaydi
+
 if not all([API_KEY, API_SECRET, TELEGRAM_TOKEN, CHAT_ID, CLAUDE_API_KEY]):
     logger.error("❌ Environment variables to'liq emas!")
     exit(1)
@@ -44,6 +50,11 @@ ACTIVE_POSITIONS = {}
 BOT_RUNNING = True
 LAST_REPORT_DATE = None
 TELEGRAM_OFFSET = 0
+LAST_ANALYSIS_TIME = None
+CLAUDE_CALLS_DATE = None
+CLAUDE_CALLS_TODAY = 0
+CLAUDE_LIMIT_NOTIFIED = False
+CLAUDE_PAUSED_UNTIL = None
 
 
 # ─── TELEGRAM ────────────────────────────────────────────────────────────────
@@ -80,7 +91,7 @@ def handle_command(text, chat_id):
             send_telegram("📭 Hozir ochiq position yo'q", chat_id)
         else:
             msg = "📊 <b>Ochiq Positionlar:</b>\n" + "━" * 30 + "\n"
-            for sym, pos in ACTIVE_POSITIONS.items():
+            for sym, pos in list(ACTIVE_POSITIONS.items()):
                 try:
                     ticker = client.futures_symbol_ticker(symbol=sym)
                     cur = float(ticker['price'])
@@ -89,7 +100,7 @@ def handle_command(text, chat_id):
                         pnl_pct = ((entry - cur) / entry) * 100
                     else:
                         pnl_pct = ((cur - entry) / entry) * 100
-                    pnl_amt = pnl_pct * POSITION_SIZE / 100
+                    pnl_amt = position_pnl_usd(pos, pnl_pct)
                     emoji = "🟢" if pnl_amt > 0 else "🔴"
                     msg += f"{emoji} <b>{sym}</b> ({pos['type']})\n"
                     msg += f"   Entry: ${entry:,.4f} → Hozir: ${cur:,.4f}\n"
@@ -149,6 +160,8 @@ def telegram_listener():
                 msg = update.get('message', {})
                 text = msg.get('text', '')
                 chat_id = str(msg.get('chat', {}).get('id', ''))
+                if chat_id != str(CHAT_ID):
+                    continue  # buyruqlar faqat egasining chatidan qabul qilinadi
                 if text.startswith('/'):
                     handle_command(text, chat_id)
             time.sleep(2)
@@ -216,20 +229,22 @@ def get_market_data(symbol):
         ticker = client.futures_symbol_ticker(symbol=symbol)
         current_price = float(ticker['price'])
 
+        # RSI(14) to'g'ri chiqishi uchun har timeframe'dan 50 ta sham olinadi
+        # (oldin 4h uchun 12 ta olinardi va RSI doim 50 qaytardi)
         # 1h ma'lumot
-        klines_1h = client.futures_klines(symbol=symbol, interval='1h', limit=24)
+        klines_1h = client.futures_klines(symbol=symbol, interval='1h', limit=50)
         closes_1h = [float(k[4]) for k in klines_1h]
         highs_1h = [float(k[2]) for k in klines_1h]
         lows_1h = [float(k[3]) for k in klines_1h]
         volumes_1h = [float(k[7]) for k in klines_1h]
 
         # 15m ma'lumot
-        klines_15m = client.futures_klines(symbol=symbol, interval='15m', limit=24)
+        klines_15m = client.futures_klines(symbol=symbol, interval='15m', limit=50)
         closes_15m = [float(k[4]) for k in klines_15m]
         volumes_15m = [float(k[7]) for k in klines_15m]
 
         # 4h ma'lumot
-        klines_4h = client.futures_klines(symbol=symbol, interval='4h', limit=12)
+        klines_4h = client.futures_klines(symbol=symbol, interval='4h', limit=50)
         closes_4h = [float(k[4]) for k in klines_4h]
         highs_4h = [float(k[2]) for k in klines_4h]
         lows_4h = [float(k[3]) for k in klines_4h]
@@ -264,7 +279,30 @@ def get_market_data(symbol):
 
 # ─── CLAUDE AI ───────────────────────────────────────────────────────────────
 
-def analyze_with_claude(market_data):
+def claude_budget_ok():
+    """Kunlik chegara va kredit pauzasi: Claude'ga yana murojaat qilsa bo'ladimi"""
+    global CLAUDE_CALLS_DATE, CLAUDE_CALLS_TODAY, CLAUDE_LIMIT_NOTIFIED
+    now = datetime.utcnow()
+    if CLAUDE_PAUSED_UNTIL and now < CLAUDE_PAUSED_UNTIL:
+        return False
+    if CLAUDE_CALLS_DATE != now.date():
+        CLAUDE_CALLS_DATE = now.date()
+        CLAUDE_CALLS_TODAY = 0
+        CLAUDE_LIMIT_NOTIFIED = False
+    if CLAUDE_CALLS_TODAY >= MAX_CLAUDE_CALLS_PER_DAY:
+        if not CLAUDE_LIMIT_NOTIFIED:
+            CLAUDE_LIMIT_NOTIFIED = True
+            logger.warning(f"⏸ Kunlik Claude chegarasi ({MAX_CLAUDE_CALLS_PER_DAY}) tugadi")
+            send_telegram(
+                f"⏸ Bugungi Claude chegarasi ({MAX_CLAUDE_CALLS_PER_DAY} ta chaqiruv) tugadi.\n"
+                "Yangi tahlil 00:00 UTC dan keyin. Ochiq pozitsiyalar kuzatilishda davom etadi."
+            )
+        return False
+    return True
+
+
+def analyze_with_claude(market_data, position_size):
+    global CLAUDE_CALLS_TODAY, CLAUDE_PAUSED_UNTIL
     try:
         symbol = market_data['symbol']
         prompt = f"""Sen professional Smart Money Futures trader. {symbol} uchun signal ber.
@@ -291,7 +329,7 @@ Narx: ${market_data['current_price']:,.6f}
 - Narx o'zgarish (15m): {market_data['price_change_15m']:.2f}%
 
 Smart Money tahlil: Liquidity, Supply/Demand, Order Flow, Market Structure.
-Size: {POSITION_SIZE} USDT | Leverage: {LEVERAGE}x | SL: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
+Size: {position_size} USDT | Leverage: {LEVERAGE}x | SL: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
 
 MUHIM QOIDA:
 - Faqat narx {TAKE_PROFIT_PERCENT}% yurishi ANIQ bo'lganda LONG yoki SHORT ber
@@ -310,6 +348,7 @@ FAQAT JSON (O'zbek tilida), boshqa hech narsa yozmang:
     "risk_reward_ratio": float
 }}"""
 
+        CLAUDE_CALLS_TODAY += 1
         response = requests.post(
             "https://api.anthropic.com/v1/messages",
             headers={
@@ -332,15 +371,17 @@ FAQAT JSON (O'zbek tilida), boshqa hech narsa yozmang:
             if json_start != -1 and json_end > json_start:
                 return json.loads(text[json_start:json_end])
 
-        # Kredit tugagan bo'lsa Telegram'ga xabar yuborish
+        # Kredit tugagan bo'lsa: tahlilni pauza qilish va BITTA Telegram xabar
         error_text = response.text
         if 'credit balance is too low' in error_text or 'insufficient_quota' in error_text:
+            CLAUDE_PAUSED_UNTIL = datetime.utcnow() + timedelta(minutes=CREDIT_PAUSE_MIN)
             send_telegram(
                 "⚠️ <b>DIQQAT: Claude API krediti tugadi!</b>\n\n"
-                "Bot ishlashni to'xtatdi.\n"
+                f"Yangi tahlil {CREDIT_PAUSE_MIN} daqiqaga to'xtatildi, keyin bot o'zi qayta urinadi.\n"
+                "Ochiq pozitsiyalar kuzatilishda davom etadi.\n"
                 "console.anthropic.com/settings/billing da kredit soling."
             )
-            logger.error("⚠️ Claude API krediti tugadi! Telegram xabar yuborildi.")
+            logger.error("⚠️ Claude API krediti tugadi! Tahlil pauza qilindi.")
 
         logger.error(f"❌ Claude API xatosi ({symbol}): {error_text[:200]}")
         return None
@@ -352,16 +393,40 @@ FAQAT JSON (O'zbek tilida), boshqa hech narsa yozmang:
 
 # ─── POSITION MANAGEMENT ─────────────────────────────────────────────────────
 
-def open_position(symbol, analysis, position_size):
+def position_pnl_usd(pos, pnl_pct):
+    """Narx o'zgarishi foizidan USDT PnL: marja × leverage (komissiyasiz)"""
+    return pnl_pct / 100 * pos['position_size'] * LEVERAGE
+
+
+def calc_levels(action, entry):
+    """SL/TP har doim sozlamalardan va to'g'ri tomonda hisoblanadi"""
+    if action == 'LONG':
+        sl = entry * (1 - STOP_LOSS_PERCENT / 100)
+        tp = entry * (1 + TAKE_PROFIT_PERCENT / 100)
+    else:  # SHORT
+        sl = entry * (1 + STOP_LOSS_PERCENT / 100)
+        tp = entry * (1 - TAKE_PROFIT_PERCENT / 100)
+    # float shovqinini olib tashlash (100 * 1.1 = 110.00000000000001 bo'lmasin)
+    return round(sl, 10), round(tp, 10)
+
+
+def open_position(symbol, analysis, position_size, fallback_price):
     if symbol in ACTIVE_POSITIONS:
         return False
 
     action = analysis['action']
-    entry = float(analysis['entry_price'])
-    sl = float(analysis['stop_loss'])
-    tp = float(analysis['take_profit'])
-    quantity = round(position_size * LEVERAGE / entry, 4)
-    risk = position_size * (STOP_LOSS_PERCENT / 100)
+    # Kirish narxi Claude javobidan emas, hozirgi bozor narxidan olinadi
+    try:
+        entry = float(client.futures_symbol_ticker(symbol=symbol)['price'])
+    except Exception:
+        entry = float(fallback_price)
+    # Claude bergan entry/SL/TP ishlatilmaydi: model ularni noto'g'ri tomonga qo'yishi mumkin
+    sl, tp = calc_levels(action, entry)
+    exposure = position_size * LEVERAGE
+    quantity = round(exposure / entry, 4)
+    risk = exposure * (STOP_LOSS_PERCENT / 100)
+    rr = TAKE_PROFIT_PERCENT / STOP_LOSS_PERCENT
+    reason = str(analysis.get('reason', ''))
 
     position = {
         "timestamp": datetime.now().isoformat(),
@@ -373,10 +438,10 @@ def open_position(symbol, analysis, position_size):
         "take_profit": tp,
         "quantity": quantity,
         "confidence": analysis['confidence'],
-        "reason": analysis['reason'],
+        "reason": reason,
         "position_size": position_size,
         "risk_amount": risk,
-        "risk_reward": analysis.get('risk_reward_ratio', 0),
+        "risk_reward": rr,
         "pnl": 0
     }
 
@@ -390,12 +455,12 @@ def open_position(symbol, analysis, position_size):
 📊 Entry:       ${entry:,.6f}
 🎯 Take Profit: ${tp:,.6f}
 🛑 Stop Loss:   ${sl:,.6f}
-💰 Size: ${position_size} | Leverage: {LEVERAGE}x | Exposure: ${position_size * LEVERAGE:.2f}
+💰 Size: ${position_size} | Leverage: {LEVERAGE}x | Exposure: ${exposure:.2f}
 💸 Risk: ${risk:.2f}
-📈 R/R: {analysis.get('risk_reward_ratio', 0):.2f}
-💪 Confidence: {analysis['confidence']}%
+📈 R/R: {rr:.2f}
+💪 Confidence: {analysis['confidence']:.0f}%
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-💡 {analysis['reason']}
+💡 {html.escape(reason)}
 🕐 {position['timestamp'][:19]}
 """
     send_telegram(msg)
@@ -405,7 +470,7 @@ def open_position(symbol, analysis, position_size):
 
 def monitor_positions():
     to_close = []
-    for symbol, pos in ACTIVE_POSITIONS.items():
+    for symbol, pos in list(ACTIVE_POSITIONS.items()):
         try:
             ticker = client.futures_symbol_ticker(symbol=symbol)
             cur = float(ticker['price'])
@@ -420,7 +485,7 @@ def monitor_positions():
                 hit_tp = cur >= pos['take_profit']
                 hit_sl = cur <= pos['stop_loss']
 
-            pos['pnl'] = pnl_pct * POSITION_SIZE / 100
+            pos['pnl'] = position_pnl_usd(pos, pnl_pct)
 
             if hit_tp:
                 to_close.append((symbol, "TAKE_PROFIT", cur))
@@ -445,9 +510,10 @@ def close_position(symbol, reason, current_price):
     else:
         pnl_pct = ((current_price - entry) / entry) * 100
 
-    pnl_amt = pnl_pct * pos.get('position_size', 50) / 100
+    pnl_amt = position_pnl_usd(pos, pnl_pct)
     pos['status'] = 'CLOSED'
     pos['pnl'] = pnl_amt
+    pos['closed_at'] = datetime.utcnow().isoformat()
     emoji = "✅" if pnl_amt > 0 else "❌"
 
     msg = f"""
@@ -479,7 +545,7 @@ def send_daily_report():
     today_trades = [
         t for t in TRADES
         if t.get('status') == 'CLOSED'
-        and t['timestamp'][:10] == str(today)
+        and t.get('closed_at', t['timestamp'])[:10] == str(today)
     ]
 
     if not today_trades:
@@ -504,18 +570,81 @@ def send_daily_report():
 
 # ─── MAIN LOOP ────────────────────────────────────────────────────────────────
 
+def analyze_and_open():
+    """Bo'sh slotlar uchun yangi pozitsiya izlash"""
+    global LAST_ANALYSIS_TIME
+    if len(ACTIVE_POSITIONS) >= MAX_POSITIONS:
+        return
+    LAST_ANALYSIS_TIME = datetime.utcnow()
+
+    free_balance = get_free_balance()
+    position_size = round(free_balance * BALANCE_PERCENT, 2)
+
+    if position_size < 5:
+        logger.warning(f"⚠️ Balans juda kam: ${free_balance:.2f}")
+        send_telegram(f"⚠️ Balans juda kam: ${free_balance:.2f}\nMinimal $20 USDT kerak.")
+        return
+
+    logger.info(f"📐 Position size: ${position_size} (${free_balance:.2f} ning {BALANCE_PERCENT * 100:.0f}%) × {LEVERAGE}x = ${position_size * LEVERAGE:.2f}")
+
+    symbols = get_volatile_symbols(TOP_N)
+    opened = 0
+    needed = MAX_POSITIONS - len(ACTIVE_POSITIONS)
+
+    for symbol in symbols:
+        if not BOT_RUNNING or opened >= needed:
+            break
+        if symbol in ACTIVE_POSITIONS:
+            continue
+        if not claude_budget_ok():
+            break  # kunlik chegara tugadi yoki kredit pauzasi
+
+        market_data = get_market_data(symbol)
+        if not market_data:
+            continue
+
+        analysis = analyze_with_claude(market_data, position_size)
+        if not analysis:
+            continue
+
+        action = str(analysis.get('action', 'HOLD')).upper()
+        try:
+            confidence = float(analysis.get('confidence', 0))
+        except (TypeError, ValueError):
+            confidence = 0
+
+        logger.info(f"📊 {symbol}: {action} | {confidence:.0f}% | RSI 4h:{market_data['rsi_4h']:.1f} 1h:{market_data['rsi_1h']:.1f} 15m:{market_data['rsi_15m']:.1f}")
+
+        if action in ('LONG', 'SHORT') and confidence >= CONFIDENCE_THRESHOLD:
+            analysis['action'] = action
+            analysis['confidence'] = confidence
+            if open_position(symbol, analysis, position_size, market_data['current_price']):
+                opened += 1
+
+        time.sleep(3)
+
+
+def analysis_due():
+    """Oxirgi tahlildan beri ANALYSIS_INTERVAL_MIN o'tdimi"""
+    if LAST_ANALYSIS_TIME is None:
+        return True
+    return datetime.utcnow() - LAST_ANALYSIS_TIME >= timedelta(minutes=ANALYSIS_INTERVAL_MIN)
+
+
 def trading_loop():
     logger.info("🚀 Smart Money AI Futures Agent ishga tushdi!")
     logger.info(f"📋 Har siklda TOP {TOP_N} volatile coin tahlil qilinadi")
-    logger.info(f"💰 Har bir coin: ${POSITION_SIZE} USDT | {LEVERAGE}x | Min confidence: {CONFIDENCE_THRESHOLD}%")
+    logger.info(f"💰 Har savdoga: bo'sh balansning {BALANCE_PERCENT * 100:.0f}% | {LEVERAGE}x | Min confidence: {CONFIDENCE_THRESHOLD}%")
+    logger.info(f"⏰ Tahlil oralig'i: {ANALYSIS_INTERVAL_MIN} daqiqa | Claude chegarasi: kuniga {MAX_CLAUDE_CALLS_PER_DAY} ta")
 
     send_telegram(f"""
 🚀 <b>Smart Money AI Futures Agent ishga tushdi!</b>
 {'━' * 35}
 🔥 Har siklda TOP {TOP_N} volatile coin
-💰 Har bir coin: ${POSITION_SIZE} USDT ({LEVERAGE}x)
+💰 Har savdoga: bo'sh balansning {BALANCE_PERCENT * 100:.0f}% ({LEVERAGE}x)
 🎯 LONG va SHORT signallar
-⏰ Har 2 soatda tahlil (15m+1h+4h)
+⏰ Bo'sh slot bo'lsa har {ANALYSIS_INTERVAL_MIN} daqiqada tahlil (pozitsiya yopilsa — darhol)
+🧮 Claude chegarasi: kuniga {MAX_CLAUDE_CALLS_PER_DAY} ta chaqiruv
 💪 Min confidence: {CONFIDENCE_THRESHOLD}%
 🛑 Stop Loss: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -524,53 +653,6 @@ def trading_loop():
     # Telegram listener alohida threadda
     listener_thread = threading.Thread(target=telegram_listener, daemon=True)
     listener_thread.start()
-
-    def analyze_and_open():
-        """Yangi pozitsiya ochish uchun tahlil"""
-        if len(ACTIVE_POSITIONS) >= MAX_POSITIONS:
-            return
-
-        free_balance = get_free_balance()
-        position_size = round(free_balance * BALANCE_PERCENT, 2)
-
-        if position_size < 5:
-            logger.warning(f"⚠️ Balans juda kam: ${free_balance:.2f}")
-            send_telegram(f"⚠️ Balans juda kam: ${free_balance:.2f}\nMinimal $20 USDT kerak.")
-            return
-
-        logger.info(f"📐 Position size: ${position_size} (${free_balance:.2f} ning 25%) × {LEVERAGE}x = ${position_size * LEVERAGE:.2f}")
-
-        symbols = get_volatile_symbols(TOP_N)
-        opened = 0
-        needed = MAX_POSITIONS - len(ACTIVE_POSITIONS)
-
-        for symbol in symbols:
-            if not BOT_RUNNING or opened >= needed:
-                break
-            if symbol in ACTIVE_POSITIONS:
-                continue
-
-            market_data = get_market_data(symbol)
-            if not market_data:
-                continue
-
-            analysis = analyze_with_claude(market_data)
-            if not analysis:
-                continue
-
-            action = analysis.get('action', 'HOLD')
-            confidence = analysis.get('confidence', 0)
-
-            logger.info(f"📊 {symbol}: {action} | {confidence}% | RSI 4h:{market_data['rsi_4h']:.1f} 1h:{market_data['rsi_1h']:.1f} 15m:{market_data['rsi_15m']:.1f}")
-
-            if action in ('LONG', 'SHORT') and confidence >= CONFIDENCE_THRESHOLD:
-                if open_position(symbol, analysis, position_size):
-                    opened += 1
-
-            time.sleep(3)
-
-    # Boshlanishda 2 ta pozitsiya ochishga urinish
-    analyze_and_open()
 
     while BOT_RUNNING:
         try:
@@ -582,9 +664,11 @@ def trading_loop():
             if ACTIVE_POSITIONS:
                 monitor_positions()
 
-            # Pozitsiya yopilganmi? → darhol yangi tahlil
-            if len(ACTIVE_POSITIONS) < prev_count or len(ACTIVE_POSITIONS) < MAX_POSITIONS:
-                logger.info(f"🔄 Pozitsiya yopildi yoki bo'sh slot bor → yangi tahlil boshlandi")
+            # Yangi tahlil: pozitsiya yopilganda darhol, aks holda bo'sh slot bo'lsa
+            # har ANALYSIS_INTERVAL_MIN daqiqada (oldin har ~4 daqiqada 20 ta Claude chaqiruvi bo'lardi)
+            just_closed = len(ACTIVE_POSITIONS) < prev_count
+            if len(ACTIVE_POSITIONS) < MAX_POSITIONS and (just_closed or analysis_due()):
+                logger.info("🔄 Bo'sh slot bor → yangi tahlil boshlandi")
                 analyze_and_open()
 
             closed = [t for t in TRADES if t.get('status') == 'CLOSED']
