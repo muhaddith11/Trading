@@ -450,7 +450,8 @@ def ask_gemini(prompt):
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"},
     }
-    for _ in range(len(GEMINI_API_KEYS)):
+    tried_keys, busy_retries = 0, 0
+    while tried_keys < len(GEMINI_API_KEYS):
         key = GEMINI_API_KEYS[GEMINI_KEY_INDEX % len(GEMINI_API_KEYS)]
         r = requests.post(url, headers={"x-goog-api-key": key, "content-type": "application/json"},
                           json=body, timeout=60)
@@ -462,6 +463,11 @@ def ask_gemini(prompt):
                 return None, f"kutilmagan javob: {r.text[:200]}"
         if r.status_code == 429:
             GEMINI_KEY_INDEX += 1   # bu kalitning limiti tugadi — keyingisi
+            tried_keys += 1
+            continue
+        if r.status_code in (500, 503) and busy_retries < 2:
+            busy_retries += 1       # Google serveri band — biroz kutib qayta urinish
+            time.sleep(15 * busy_retries)
             continue
         return None, f"{r.status_code}: {r.text[:200]}"
     return None, 'quota'
