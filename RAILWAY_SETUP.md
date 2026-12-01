@@ -18,6 +18,7 @@ Railway Dashboard → Variables:
 | `CLAUDE_API_KEY` | ✅ | console.anthropic.com dan |
 | `ANALYSIS_INTERVAL_MIN` | — | Tahlillar orasidagi daqiqa (standart: `120`) |
 | `MAX_CLAUDE_CALLS_PER_DAY` | — | Kunlik Claude chaqiruvlari chegarasi (standart: `300`) |
+| `JOURNAL_PATH` | — | Jurnal fayli yo'li. Odatda kerak emas: Volume ulansa, bot o'zi `<volume>/signals.csv` ga yozadi |
 
 ## 2️⃣ DEPLOY
 
@@ -44,12 +45,37 @@ Binance AQSh va ba'zi davlatlardan ulanishni bloklaydi. Railway → Settings →
 2. Har biri uchun 15m / 1h / 4h RSI, hajm va narx o'zgarishini Claude'ga yuboradi.
 3. Claude LONG/SHORT bersa va ishonch ≥ 75% bo'lsa — Telegram'ga signal yuboradi.
    Entry hozirgi narx, SL −3% / TP +10% kodda hisoblanadi.
-4. Pozitsiyani har daqiqada kuzatib, SL yoki TP'ga yetganda yopilganini xabar qiladi.
+4. Pozitsiyani har daqiqada 1 daqiqalik shamlar bo'yicha kuzatadi (qisqa sakrashlar ham o'tkazib yuborilmaydi)
+   va SL yoki TP'ga yetganda yopilganini xabar qiladi. Natija komissiya (0.05% + 0.05%) bilan hisoblanadi.
+5. Har bir signal va uning natijasi jurnalga (`signals.csv`) yoziladi — pastdagi "Claude sinovi"ga qarang.
 
 ⚠️ Bot **Binance'ga order yubormaydi** — bu signal/qog'ozda savdo boti. PnL hisob-kitob, haqiqiy pul emas.
-Holat xotirada saqlanadi: qayta ishga tushsa ochiq pozitsiyalar va statistika yo'qoladi.
 
-Telegram buyruqlari: `/status`, `/stats`, `/top`, `/stop`, `/help`.
+Telegram buyruqlari: `/hisobot`, `/jurnal`, `/status`, `/stats`, `/top`, `/stop`, `/help`.
+
+## 📒 CLAUDE SINOVI (JURNAL)
+
+Maqsad: Claude haqiqatan yaxshi signal beradimi — pulsiz tekshirish.
+
+Backtest (2026-yil may–oktabr, Binance futures) ko'rsatdiki, shu qoidalar bilan (SL 3% / TP 10%, eng volatil
+20 coin) **tasodifiy** tanlovda maqsad stopdan oldin **22.8%** hollarda uriladi, zarar qilmaslik uchun esa
+**23.8%** kerak. Ya'ni foyda faqat Claude tasodifiydan sezilarli yaxshi tanlasa chiqadi.
+
+- `/hisobot` — nechta savdo yopilgan, nechtasi yutgan, ulush va xulosa (kamida 100 ta yopilgan savdodan keyin).
+- `/jurnal` — barcha signallar faylini (`signals.csv`) yuboradi, Excel'da ochsa bo'ladi.
+- Har kuni 19:00 UTC (Toshkent 00:00) da kunlik hisobot bilan birga sinov holati va jurnal nusxasi keladi.
+
+### Jurnal yo'qolmasligi uchun: Railway Volume
+
+Railway'da oddiy fayllar har qayta ishga tushishda o'chadi. Jurnal saqlanib qolishi uchun:
+
+1. Railway → loyiha → servis ustida o'ng tugma (yoki `Ctrl/Cmd + K`) → **Add Volume** (yoki **+ New → Volume**).
+2. Mount path: `/data`.
+3. Redeploy. Bot ishga tushganda xabarida "Volume ulanmagan" ogohlantirishi **chiqmasa** — hammasi joyida.
+
+Volume ulanganda Railway `RAILWAY_VOLUME_MOUNT_PATH` ni o'zi qo'yadi va bot jurnalni `/data/signals.csv` ga
+yozadi. Bot qayta ishga tushsa, savdolar va ochiq pozitsiyalar shu fayldan tiklanadi, to'xtab turgan vaqtda
+SL/TP urilgan bo'lsa ham daqiqalik shamlardan topiladi.
 
 ## 🛠️ LOCALHOST'DA TEST QILISH
 

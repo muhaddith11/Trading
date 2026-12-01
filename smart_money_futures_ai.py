@@ -1,11 +1,13 @@
 import os
+import csv
+import math
 import time
 import json
 import html
 import logging
 import requests
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from binance.client import Client
 from binance.exceptions import BinanceAPIException
 
@@ -33,6 +35,19 @@ MAX_POSITIONS = 2       # Bir vaqtda max 2 ta ochiq pozitsiya
 ANALYSIS_INTERVAL_MIN = int(os.environ.get('ANALYSIS_INTERVAL_MIN', '120'))       # bo'sh slot bo'lsa ham, tahlillar orasida kamida shuncha daqiqa
 MAX_CLAUDE_CALLS_PER_DAY = int(os.environ.get('MAX_CLAUDE_CALLS_PER_DAY', '300'))  # kunlik Claude chaqiruvlari chegarasi (UTC kun)
 CREDIT_PAUSE_MIN = 60   # kredit tugasa, shuncha daqiqa Claude'ga murojaat qilinmaydi
+
+# Claude sinovi: har bir signal va natijasi jurnalga (CSV) yoziladi.
+# Railway'da Volume ulansa, fayl o'sha diskda turadi va bot qayta ishga tushganda yo'qolmaydi.
+FEE_RATE = 0.0005          # Binance taker komissiyasi: kirishda va chiqishda
+BASELINE_WIN_PCT = 22.8    # backtest (2026-05..10): tasodifiy tanlovda maqsad stopdan oldin urilish ulushi, %
+BREAKEVEN_WIN_PCT = (STOP_LOSS_PERCENT + 200 * FEE_RATE) / (TAKE_PROFIT_PERCENT + STOP_LOSS_PERCENT) * 100  # ≈23.8
+MIN_SAMPLE = 100           # xulosa qilish uchun kamida shuncha yopilgan savdo
+_VOLUME_DIR = os.environ.get('RAILWAY_VOLUME_MOUNT_PATH')   # Railway Volume ulansa o'zi qo'yadi
+JOURNAL_PATH = os.environ.get('JOURNAL_PATH') or (os.path.join(_VOLUME_DIR, 'signals.csv') if _VOLUME_DIR else 'signals.csv')
+JOURNAL_PERSISTENT = bool(os.environ.get('JOURNAL_PATH') or _VOLUME_DIR)
+JOURNAL_FIELDS = ["id", "ochilgan_utc", "coin", "yonalish", "ishonch", "kirish", "stop", "maqsad", "marja_usdt",
+                  "holat", "yopilgan_utc", "chiqish", "natija_marjaga_foiz", "sabab"]
+JOURNAL_LOCK = threading.Lock()
 
 if not all([API_KEY, API_SECRET, TELEGRAM_TOKEN, CHAT_ID, CLAUDE_API_KEY]):
     logger.error("❌ Environment variables to'liq emas!")
@@ -71,6 +86,16 @@ def send_telegram(msg, chat_id=None):
         logger.error(f"❌ Telegram xatosi: {e}")
 
 
+def send_telegram_file(path, caption, chat_id=None):
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendDocument"
+        with open(path, 'rb') as f:
+            requests.post(url, data={"chat_id": chat_id or CHAT_ID, "caption": caption},
+                          files={"document": (os.path.basename(path), f)}, timeout=30)
+    except Exception as e:
+        logger.error(f"❌ Telegram fayl yuborish xatosi: {e}")
+
+
 def get_telegram_updates():
     global TELEGRAM_OFFSET
     try:
@@ -96,10 +121,7 @@ def handle_command(text, chat_id):
                     ticker = client.futures_symbol_ticker(symbol=sym)
                     cur = float(ticker['price'])
                     entry = pos['entry_price']
-                    if pos['type'] == 'SHORT':
-                        pnl_pct = ((entry - cur) / entry) * 100
-                    else:
-                        pnl_pct = ((cur - entry) / entry) * 100
+                    pnl_pct = price_change_pct(pos, cur)
                     pnl_amt = position_pnl_usd(pos, pnl_pct)
                     emoji = "🟢" if pnl_amt > 0 else "🔴"
                     msg += f"{emoji} <b>{sym}</b> ({pos['type']})\n"
@@ -138,14 +160,25 @@ def handle_command(text, chat_id):
         msg += "\n".join([f"• {s}" for s in symbols])
         send_telegram(msg, chat_id)
 
+    elif text == "/hisobot":
+        send_telegram(journal_report(), chat_id)
+
+    elif text == "/jurnal":
+        if os.path.exists(JOURNAL_PATH):
+            send_telegram_file(JOURNAL_PATH, "📒 Signallar jurnali (Excel'da ochsa bo'ladi)", chat_id)
+        else:
+            send_telegram("📭 Jurnal hali bo'sh: birorta signal bo'lmagan", chat_id)
+
     elif text == "/help":
         msg = """🤖 <b>Bot buyruqlari:</b>
 ━━━━━━━━━━━━━━━━━━━━━
-/status — ochiq positionlar
-/stats  — umumiy statistika
-/top    — hozirgi top coinlar
-/stop   — botni to'xtatish
-/help   — yordam"""
+/hisobot — Claude sinovi: necha marta yutdi, xulosa
+/jurnal  — barcha signallar faylini yuborish
+/status  — ochiq positionlar
+/stats   — umumiy statistika
+/top     — hozirgi top coinlar
+/stop    — botni to'xtatish
+/help    — yordam"""
         send_telegram(msg, chat_id)
 
 
@@ -398,6 +431,20 @@ def position_pnl_usd(pos, pnl_pct):
     return pnl_pct / 100 * pos['position_size'] * LEVERAGE
 
 
+def price_change_pct(pos, price):
+    """Pozitsiya foydasiga narx o'zgarishi, % (SHORT uchun narx tushsa musbat)"""
+    entry = pos['entry_price']
+    if pos['type'] == 'SHORT':
+        return (entry - price) / entry * 100
+    return (price - entry) / entry * 100
+
+
+def first_minute_after(iso_utc):
+    """Ochilish vaqtidan keyingi birinchi to'liq daqiqa boshi (ms) — 1m shamlarni shundan tekshiramiz"""
+    ms = int(datetime.fromisoformat(iso_utc).replace(tzinfo=timezone.utc).timestamp() * 1000)
+    return ms - ms % 60_000 + 60_000
+
+
 def calc_levels(action, entry):
     """SL/TP har doim sozlamalardan va to'g'ri tomonda hisoblanadi"""
     if action == 'LONG':
@@ -427,9 +474,13 @@ def open_position(symbol, analysis, position_size, fallback_price):
     risk = exposure * (STOP_LOSS_PERCENT / 100)
     rr = TAKE_PROFIT_PERCENT / STOP_LOSS_PERCENT
     reason = str(analysis.get('reason', ''))
+    opened_at = datetime.utcnow().isoformat(timespec='seconds')
 
     position = {
-        "timestamp": datetime.now().isoformat(),
+        "id": max((t.get('id', 0) for t in TRADES), default=0) + 1,
+        "timestamp": opened_at,
+        "opened_at": opened_at,
+        "checked_until": first_minute_after(opened_at),
         "symbol": symbol,
         "type": action,
         "status": "OPEN",
@@ -447,6 +498,7 @@ def open_position(symbol, analysis, position_size, fallback_price):
 
     ACTIVE_POSITIONS[symbol] = position
     TRADES.append(position)
+    save_journal()
 
     emoji = "🔴" if action == "SHORT" else "🟢"
     msg = f"""
@@ -468,30 +520,50 @@ def open_position(symbol, analysis, position_size, fallback_price):
     return True
 
 
+def scan_minutes(pos):
+    """Ochilgandan beri 1 daqiqalik shamlarning eng yuqori/eng past narxini ko'rib, SL yoki TP
+    urilganini aniqlaydi. Shunda tekshiruvlar orasidagi qisqa sakrashlar ham o'tkazib yuborilmaydi,
+    bot qayta ishga tushsa ham o'tgan vaqt qayta ko'riladi.
+    Qaytaradi (sabab, chiqish narxi, oxirgi narx); urilmagan bo'lsa sabab None."""
+    is_long = pos['type'] == 'LONG'
+    sl, tp = pos['stop_loss'], pos['take_profit']
+    last_close = None
+    while True:
+        klines = client.futures_klines(symbol=pos['symbol'], interval='1m',
+                                       startTime=pos['checked_until'], limit=1000)
+        if not klines:
+            return None, None, last_close
+        for k in klines:
+            o, h, l = float(k[1]), float(k[2]), float(k[3])
+            last_close = float(k[4])
+            if is_long:
+                gap_sl, gap_tp, sl_hit, tp_hit = o <= sl, o >= tp, l <= sl, h >= tp
+            else:
+                gap_sl, gap_tp, sl_hit, tp_hit = o >= sl, o <= tp, h >= sl, l <= tp
+            if gap_sl:
+                return "STOP_LOSS", o, last_close      # narx sakrab SL ortida ochildi
+            if gap_tp:
+                return "TAKE_PROFIT", o, last_close
+            if sl_hit:
+                return "STOP_LOSS", sl, last_close     # bitta daqiqada ikkalasi bo'lsa ham SL (ehtiyotkor)
+            if tp_hit:
+                return "TAKE_PROFIT", tp, last_close
+        if len(klines) < 1000:
+            # oxirgi sham hali yopilmagan bo'lishi mumkin: keyingi safar shu shamdan qayta boshlanadi
+            pos['checked_until'] = int(klines[-1][0])
+            return None, None, last_close
+        pos['checked_until'] = int(klines[-1][0]) + 60_000
+
+
 def monitor_positions():
     to_close = []
     for symbol, pos in list(ACTIVE_POSITIONS.items()):
         try:
-            ticker = client.futures_symbol_ticker(symbol=symbol)
-            cur = float(ticker['price'])
-            entry = pos['entry_price']
-
-            if pos['type'] == 'SHORT':
-                pnl_pct = ((entry - cur) / entry) * 100
-                hit_tp = cur <= pos['take_profit']
-                hit_sl = cur >= pos['stop_loss']
-            else:  # LONG
-                pnl_pct = ((cur - entry) / entry) * 100
-                hit_tp = cur >= pos['take_profit']
-                hit_sl = cur <= pos['stop_loss']
-
-            pos['pnl'] = position_pnl_usd(pos, pnl_pct)
-
-            if hit_tp:
-                to_close.append((symbol, "TAKE_PROFIT", cur))
-            elif hit_sl:
-                to_close.append((symbol, "STOP_LOSS", cur))
-
+            reason, exit_price, last = scan_minutes(pos)
+            if last is not None:
+                pos['pnl'] = position_pnl_usd(pos, price_change_pct(pos, last))
+            if reason:
+                to_close.append((symbol, reason, exit_price))
         except Exception as e:
             logger.error(f"❌ Monitor xatosi ({symbol}): {e}")
 
@@ -499,33 +571,159 @@ def monitor_positions():
         close_position(symbol, reason, price)
 
 
-def close_position(symbol, reason, current_price):
+def close_position(symbol, reason, exit_price):
     pos = ACTIVE_POSITIONS.pop(symbol, None)
     if not pos:
         return
 
     entry = pos['entry_price']
-    if pos['type'] == 'SHORT':
-        pnl_pct = ((entry - current_price) / entry) * 100
-    else:
-        pnl_pct = ((current_price - entry) / entry) * 100
-
-    pnl_amt = position_pnl_usd(pos, pnl_pct)
+    pnl_pct = price_change_pct(pos, exit_price)
+    # komissiya: kirishda va chiqishda pozitsiya hajmining 0.05% i
+    net_pct = pnl_pct - FEE_RATE * (1 + exit_price / entry) * 100
+    pnl_amt = position_pnl_usd(pos, net_pct)
+    won = reason == "TAKE_PROFIT"
     pos['status'] = 'CLOSED'
     pos['pnl'] = pnl_amt
-    pos['closed_at'] = datetime.utcnow().isoformat()
-    emoji = "✅" if pnl_amt > 0 else "❌"
+    pos['closed_at'] = datetime.utcnow().isoformat(timespec='seconds')
+    pos['exit_price'] = exit_price
+    pos['outcome'] = 'TP' if won else 'SL'
+    pos['result_margin_pct'] = net_pct * LEVERAGE
+    save_journal()
 
+    title = "✅ <b>MAQSADGA YETDI (TP)" if won else "❌ <b>STOP URILDI (SL)"
     msg = f"""
-{emoji} <b>POSITION YOPILDI: {symbol}</b>
+{title}: {symbol}</b>
 {'━' * 35}
-🎯 Sabab: {reason}
-📊 {pos['type']}: ${entry:,.6f} → ${current_price:,.6f}
-{'🟢' if pnl_amt > 0 else '🔴'} PnL: {pnl_pct:+.2f}% (${pnl_amt:+,.2f})
-🕐 {datetime.now().isoformat()[:19]}
+📊 {pos['type']}: ${entry:,.6f} → ${exit_price:,.6f}
+{'🟢' if pnl_amt > 0 else '🔴'} Natija: {net_pct:+.2f}% (${pnl_amt:+,.2f}, komissiya bilan)
+🕐 {pos['closed_at'][:19]} UTC
+📒 Claude sinovi: /hisobot
 """
     send_telegram(msg)
-    logger.info(f"{emoji} {symbol} yopildi: {reason} | PnL: {pnl_pct:+.2f}%")
+    logger.info(f"{'✅' if won else '❌'} {symbol} yopildi: {reason} | {net_pct:+.2f}%")
+
+
+# ─── JURNAL (CLAUDE SINOVI) ───────────────────────────────────────────────────
+
+def journal_row(t):
+    outcome = t.get('outcome')
+    return {
+        "id": t['id'],
+        "ochilgan_utc": t['opened_at'][:19].replace('T', ' '),
+        "coin": t['symbol'],
+        "yonalish": t['type'],
+        "ishonch": f"{float(t['confidence']):.0f}",
+        "kirish": t['entry_price'],
+        "stop": t['stop_loss'],
+        "maqsad": t['take_profit'],
+        "marja_usdt": t['position_size'],
+        "holat": {"TP": "YUTDI", "SL": "YUTQAZDI"}.get(outcome, "OCHIQ"),
+        "yopilgan_utc": (t.get('closed_at') or '')[:19].replace('T', ' '),
+        "chiqish": t.get('exit_price', ''),
+        "natija_marjaga_foiz": f"{t['result_margin_pct']:.2f}" if outcome else '',
+        "sabab": t.get('reason', ''),
+    }
+
+
+def save_journal():
+    """Barcha signallar (ochiq va yopilgan) CSV faylga yoziladi; bot qayta ishga tushsa shundan tiklanadi"""
+    try:
+        with JOURNAL_LOCK:
+            folder = os.path.dirname(JOURNAL_PATH)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            tmp = JOURNAL_PATH + '.tmp'
+            with open(tmp, 'w', newline='', encoding='utf-8-sig') as f:   # utf-8-sig: Excel to'g'ri ochadi
+                writer = csv.DictWriter(f, fieldnames=JOURNAL_FIELDS)
+                writer.writeheader()
+                for t in list(TRADES):
+                    writer.writerow(journal_row(t))
+            os.replace(tmp, JOURNAL_PATH)
+    except Exception as e:
+        logger.error(f"❌ Jurnal yozish xatosi: {e}")
+
+
+def load_journal():
+    """Ishga tushganda jurnaldan savdolarni va ochiq pozitsiyalarni tiklash. Qaytaradi (jami, ochiq)."""
+    if TRADES:   # allaqachon xotirada: ikkinchi marta yuklab, savdolarni ikkilantirmaslik uchun
+        return len(TRADES), len(ACTIVE_POSITIONS)
+    if not os.path.exists(JOURNAL_PATH):
+        return 0, 0
+    try:
+        with open(JOURNAL_PATH, newline='', encoding='utf-8-sig') as f:
+            rows = list(csv.DictReader(f))
+        restored = []
+        for r in rows:
+            opened = r['ochilgan_utc'].replace(' ', 'T')
+            t = {"id": int(r['id']), "timestamp": opened, "opened_at": opened, "symbol": r['coin'],
+                 "type": r['yonalish'], "entry_price": float(r['kirish']), "stop_loss": float(r['stop']),
+                 "take_profit": float(r['maqsad']), "confidence": float(r['ishonch']), "reason": r['sabab'],
+                 "position_size": float(r['marja_usdt']), "pnl": 0.0}
+            if r['holat'] in ("YUTDI", "YUTQAZDI"):
+                t.update(status='CLOSED', outcome='TP' if r['holat'] == 'YUTDI' else 'SL',
+                         closed_at=r['yopilgan_utc'].replace(' ', 'T'), exit_price=float(r['chiqish']),
+                         result_margin_pct=float(r['natija_marjaga_foiz']))
+                t['pnl'] = t['result_margin_pct'] / 100 * t['position_size']
+            else:
+                t.update(status='OPEN', checked_until=first_minute_after(opened))
+            restored.append(t)
+    except Exception as e:
+        # buzilgan faylni ustidan yozib yubormaslik uchun chetga olib qo'yamiz
+        backup = f"{JOURNAL_PATH}.buzilgan-{datetime.utcnow():%Y%m%d%H%M%S}"
+        os.replace(JOURNAL_PATH, backup)
+        logger.error(f"❌ Jurnalni o'qib bo'lmadi ({e}); fayl {backup} ga ko'chirildi")
+        send_telegram("⚠️ Jurnal faylini o'qib bo'lmadi, u chetga olib qo'yildi. Yangi jurnal boshlanadi.")
+        return 0, 0
+    TRADES.extend(restored)
+    for t in restored:
+        if t['status'] == 'OPEN':
+            ACTIVE_POSITIONS[t['symbol']] = t
+    return len(restored), len(ACTIVE_POSITIONS)
+
+
+def wilson(wins, n, z=1.96):
+    """Yutish ulushi uchun taxminiy 95% oraliq (%)"""
+    p = wins / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return (c - h) * 100, (c + h) * 100
+
+
+def journal_report():
+    closed = [t for t in list(TRADES) if t.get('outcome') in ('TP', 'SL')]
+    n, open_n = len(closed), len(ACTIVE_POSITIONS)
+    head = f"📒 <b>Claude sinovi — hisobot</b>\n{'━' * 30}\n"
+    if n == 0:
+        return head + (f"Hali yopilgan savdo yo'q (ochiq: {open_n}).\n"
+                       f"Xulosa qilish uchun kamida {MIN_SAMPLE} ta yopilgan savdo kerak.")
+    wins = sum(1 for t in closed if t['outcome'] == 'TP')
+    share = wins / n * 100
+    lo, hi = wilson(wins, n)
+    money10 = sum(t['result_margin_pct'] for t in closed) / 100 * 10   # har savdoga 10$ marja
+
+    if n < MIN_SAMPLE:
+        verdict = f"⏳ Hali erta: {n}/{MIN_SAMPLE}. Xulosa qilish uchun kamida {MIN_SAMPLE} ta savdo kerak."
+    elif lo > BREAKEVEN_WIN_PCT:
+        verdict = "✅ Claude tasodifiy tanlovdan aniq yaxshi — davom ettirishga arziydi."
+    elif hi < BREAKEVEN_WIN_PCT or (n >= 2 * MIN_SAMPLE and share < BREAKEVEN_WIN_PCT):
+        verdict = "❌ Claude foyda keltirmayapti — haqiqiy pul qo'yilmasin, botni to'xtatish ma'qul."
+    elif share < BREAKEVEN_WIN_PCT:
+        verdict = "⚠️ Hozircha zararda. Aniq bilish uchun yana kuting."
+    else:
+        verdict = "🟡 Zararsizlikdan biroz yuqori, lekin hali aniq emas — yana kuting."
+
+    return head + f"""Yopilgan savdolar: {n} (ochiq: {open_n})
+✅ Yutdi: {wins}   ❌ Yutqazdi: {n - wins}
+🎯 Yutish ulushi: {share:.1f}% (taxminan {lo:.0f}–{hi:.0f}% oralig'ida)
+
+Taqqoslash uchun:
+• Tasodifiy tanlovda: {BASELINE_WIN_PCT:.1f}%
+• Zarar qilmaslik uchun kerak: {BREAKEVEN_WIN_PCT:.1f}%
+
+💵 Har savdoga 10$ qo'yilganda jami: {money10:+.2f}$ (komissiya bilan)
+{'━' * 30}
+{verdict}"""
 
 
 # ─── DAILY REPORT ─────────────────────────────────────────────────────────────
@@ -550,14 +748,13 @@ def send_daily_report():
 
     if not today_trades:
         send_telegram(f"📊 <b>Kunlik hisobot ({today})</b>\n\nBugun savdo bo'lmadi.")
-        return
+    else:
+        wins = [t for t in today_trades if t['pnl'] > 0]
+        losses = [t for t in today_trades if t['pnl'] <= 0]
+        total_pnl = sum(t['pnl'] for t in today_trades)
+        win_rate = len(wins) / len(today_trades) * 100
 
-    wins = [t for t in today_trades if t['pnl'] > 0]
-    losses = [t for t in today_trades if t['pnl'] <= 0]
-    total_pnl = sum(t['pnl'] for t in today_trades)
-    win_rate = len(wins) / len(today_trades) * 100
-
-    msg = f"""📊 <b>Kunlik hisobot — {today}</b>
+        msg = f"""📊 <b>Kunlik hisobot — {today}</b>
 {'━' * 35}
 📈 Jami savdolar: {len(today_trades)}
 ✅ Wins: {len(wins)} | ❌ Losses: {len(losses)}
@@ -565,7 +762,13 @@ def send_daily_report():
 💰 Kunlik PnL: ${total_pnl:+,.2f}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 📌 Ochiq positionlar: {len(ACTIVE_POSITIONS)}"""
-    send_telegram(msg)
+        send_telegram(msg)
+
+    # Claude sinovining umumiy holati va jurnal nusxasi (disk yo'qolsa ham nusxa chatda qoladi)
+    if TRADES:
+        send_telegram(journal_report())
+        if os.path.exists(JOURNAL_PATH):
+            send_telegram_file(JOURNAL_PATH, f"📒 Jurnal nusxasi — {today}")
 
 
 # ─── MAIN LOOP ────────────────────────────────────────────────────────────────
@@ -637,6 +840,15 @@ def trading_loop():
     logger.info(f"💰 Har savdoga: bo'sh balansning {BALANCE_PERCENT * 100:.0f}% | {LEVERAGE}x | Min confidence: {CONFIDENCE_THRESHOLD}%")
     logger.info(f"⏰ Tahlil oralig'i: {ANALYSIS_INTERVAL_MIN} daqiqa | Claude chegarasi: kuniga {MAX_CLAUDE_CALLS_PER_DAY} ta")
 
+    total, still_open = load_journal()
+    logger.info(f"📒 Jurnal: {JOURNAL_PATH} | tiklandi: {total} ta savdo, ochiq: {still_open}")
+    journal_note = "📒 Har bir signal va natijasi jurnalga yoziladi — /hisobot"
+    if total:
+        journal_note += f"\n♻️ Jurnaldan tiklandi: {total} ta savdo (ochiq: {still_open})"
+    if not JOURNAL_PERSISTENT:
+        journal_note += ("\n⚠️ Jurnal doimiy diskda emas (Railway'da Volume ulanmagan): bot qayta ishga tushsa "
+                         "jurnal yo'qoladi. Har kuni nusxasi shu chatga yuboriladi.")
+
     send_telegram(f"""
 🚀 <b>Smart Money AI Futures Agent ishga tushdi!</b>
 {'━' * 35}
@@ -647,6 +859,7 @@ def trading_loop():
 🧮 Claude chegarasi: kuniga {MAX_CLAUDE_CALLS_PER_DAY} ta chaqiruv
 💪 Min confidence: {CONFIDENCE_THRESHOLD}%
 🛑 Stop Loss: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
+{journal_note}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 📱 Buyruqlar: /help""")
 
