@@ -23,6 +23,18 @@ TELEGRAM_TOKEN = os.environ.get('TELEGRAM_TOKEN')
 CHAT_ID = os.environ.get('CHAT_ID')
 CLAUDE_API_KEY = os.environ.get('CLAUDE_API_KEY')
 
+# Bepul AI: Google Gemini. Bir nechta kalitni vergul bilan berish mumkin — birining limiti tugasa keyingisiga o'tadi.
+# Gemini kaliti bo'lmasa, Claude (pullik) ishlatiladi.
+GEMINI_API_KEYS = [k.strip() for k in (os.environ.get('GEMINI_API_KEYS') or os.environ.get('GEMINI_API_KEY') or '').split(',') if k.strip()]
+GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
+AI_PROVIDER = 'gemini' if GEMINI_API_KEYS else 'claude'
+AI_NAME = 'Gemini' if AI_PROVIDER == 'gemini' else 'Claude'
+
+# Binance kalitlari ixtiyoriy: bot order yubormaydi, narxlar esa ochiq. Kalit bo'lmasa — qog'oz rejimi:
+# har savdo PAPER_BALANCE ning 25% i bilan hisoblanadi (haqiqiy balans o'qilmaydi).
+PAPER_MODE = not (API_KEY and API_SECRET)
+PAPER_BALANCE = float(os.environ.get('PAPER_BALANCE', '100'))
+
 TOP_N = 20
 LEVERAGE = 4
 STOP_LOSS_PERCENT = 3
@@ -31,13 +43,15 @@ CONFIDENCE_THRESHOLD = 75
 BALANCE_PERCENT = 0.25  # Har savdoga balansning 25%
 MAX_POSITIONS = 2       # Bir vaqtda max 2 ta ochiq pozitsiya
 
-# Claude xarajatini cheklash (Railway Variables orqali o'zgartirsa bo'ladi)
+# AI chaqiruvlarini cheklash (muhit o'zgaruvchilari orqali o'zgartirsa bo'ladi)
 ANALYSIS_INTERVAL_MIN = int(os.environ.get('ANALYSIS_INTERVAL_MIN', '120'))       # bo'sh slot bo'lsa ham, tahlillar orasida kamida shuncha daqiqa
-MAX_CLAUDE_CALLS_PER_DAY = int(os.environ.get('MAX_CLAUDE_CALLS_PER_DAY', '300'))  # kunlik Claude chaqiruvlari chegarasi (UTC kun)
-CREDIT_PAUSE_MIN = 60   # kredit tugasa, shuncha daqiqa Claude'ga murojaat qilinmaydi
+MAX_AI_CALLS_PER_DAY = int(os.environ.get('MAX_AI_CALLS_PER_DAY') or os.environ.get('MAX_CLAUDE_CALLS_PER_DAY') or '300')  # kunlik chegara (UTC kun)
+CREDIT_PAUSE_MIN = 60   # kredit/bepul limit tugasa, shuncha daqiqa AI'ga murojaat qilinmaydi
+# Bepul Gemini daqiqasiga ~10 so'rov qabul qiladi: chaqiruvlar orasida kamida shuncha soniya
+AI_MIN_INTERVAL_SEC = float(os.environ.get('AI_MIN_INTERVAL_SEC', '7' if AI_PROVIDER == 'gemini' else '0'))
 
-# Claude sinovi: har bir signal va natijasi jurnalga (CSV) yoziladi.
-# Railway'da Volume ulansa, fayl o'sha diskda turadi va bot qayta ishga tushganda yo'qolmaydi.
+# AI sinovi: har bir signal va natijasi jurnalga (CSV) yoziladi.
+# Fayl doimiy diskda tursa (JOURNAL_PATH yoki Railway Volume), bot qayta ishga tushganda yo'qolmaydi.
 FEE_RATE = 0.0005          # Binance taker komissiyasi: kirishda va chiqishda
 BASELINE_WIN_PCT = 22.8    # backtest (2026-05..10): tasodifiy tanlovda maqsad stopdan oldin urilish ulushi, %
 BREAKEVEN_WIN_PCT = (STOP_LOSS_PERCENT + 200 * FEE_RATE) / (TAKE_PROFIT_PERCENT + STOP_LOSS_PERCENT) * 100  # ≈23.8
@@ -49,13 +63,14 @@ JOURNAL_FIELDS = ["id", "ochilgan_utc", "coin", "yonalish", "ishonch", "kirish",
                   "holat", "yopilgan_utc", "chiqish", "natija_marjaga_foiz", "sabab"]
 JOURNAL_LOCK = threading.Lock()
 
-if not all([API_KEY, API_SECRET, TELEGRAM_TOKEN, CHAT_ID, CLAUDE_API_KEY]):
-    logger.error("❌ Environment variables to'liq emas!")
+if not all([TELEGRAM_TOKEN, CHAT_ID]) or not (GEMINI_API_KEYS or CLAUDE_API_KEY):
+    logger.error("❌ Environment variables to'liq emas! Kerak: TELEGRAM_TOKEN, CHAT_ID va GEMINI_API_KEYS (yoki CLAUDE_API_KEY)")
     exit(1)
 
 try:
-    client = Client(API_KEY, API_SECRET)
-    logger.info("✅ Binance Futures API ulanish muvaffaqiyatli")
+    client = Client(API_KEY, API_SECRET)   # kalitsiz ham ishlaydi: narx va shamlar ochiq ma'lumot
+    mode = "qog'oz rejimi, kalitsiz" if PAPER_MODE else "balans o'qiladi"
+    logger.info(f"✅ Binance Futures ulanish muvaffaqiyatli ({mode})")
 except Exception as e:
     logger.error(f"❌ Binance xatosi: {e}")
     exit(1)
@@ -66,10 +81,13 @@ BOT_RUNNING = True
 LAST_REPORT_DATE = None
 TELEGRAM_OFFSET = 0
 LAST_ANALYSIS_TIME = None
-CLAUDE_CALLS_DATE = None
-CLAUDE_CALLS_TODAY = 0
-CLAUDE_LIMIT_NOTIFIED = False
-CLAUDE_PAUSED_UNTIL = None
+AI_CALLS_DATE = None
+AI_CALLS_TODAY = 0
+AI_LIMIT_NOTIFIED = False
+AI_PAUSED_UNTIL = None
+AI_LAST_CALL = 0.0
+AI_QUOTA_NOTIFIED_DATE = None
+GEMINI_KEY_INDEX = 0
 
 
 # ─── TELEGRAM ────────────────────────────────────────────────────────────────
@@ -170,9 +188,9 @@ def handle_command(text, chat_id):
             send_telegram("📭 Jurnal hali bo'sh: birorta signal bo'lmagan", chat_id)
 
     elif text == "/help":
-        msg = """🤖 <b>Bot buyruqlari:</b>
+        msg = f"""🤖 <b>Bot buyruqlari:</b>
 ━━━━━━━━━━━━━━━━━━━━━
-/hisobot — Claude sinovi: necha marta yutdi, xulosa
+/hisobot — {AI_NAME} sinovi: necha marta yutdi, xulosa
 /jurnal  — barcha signallar faylini yuborish
 /status  — ochiq positionlar
 /stats   — umumiy statistika
@@ -206,7 +224,9 @@ def telegram_listener():
 # ─── MARKET ──────────────────────────────────────────────────────────────────
 
 def get_free_balance():
-    """Binance Futures'dagi bo'sh USDT balansini olish"""
+    """Binance Futures'dagi bo'sh USDT balansini olish (qog'oz rejimida — o'zgarmas virtual balans)"""
+    if PAPER_MODE:
+        return PAPER_BALANCE
     try:
         account = client.futures_account_balance()
         for asset in account:
@@ -310,32 +330,32 @@ def get_market_data(symbol):
         return None
 
 
-# ─── CLAUDE AI ───────────────────────────────────────────────────────────────
+# ─── AI (GEMINI / CLAUDE) ─────────────────────────────────────────────────────
 
-def claude_budget_ok():
-    """Kunlik chegara va kredit pauzasi: Claude'ga yana murojaat qilsa bo'ladimi"""
-    global CLAUDE_CALLS_DATE, CLAUDE_CALLS_TODAY, CLAUDE_LIMIT_NOTIFIED
+def ai_budget_ok():
+    """Kunlik chegara va kredit/limit pauzasi: AI'ga yana murojaat qilsa bo'ladimi"""
+    global AI_CALLS_DATE, AI_CALLS_TODAY, AI_LIMIT_NOTIFIED
     now = datetime.utcnow()
-    if CLAUDE_PAUSED_UNTIL and now < CLAUDE_PAUSED_UNTIL:
+    if AI_PAUSED_UNTIL and now < AI_PAUSED_UNTIL:
         return False
-    if CLAUDE_CALLS_DATE != now.date():
-        CLAUDE_CALLS_DATE = now.date()
-        CLAUDE_CALLS_TODAY = 0
-        CLAUDE_LIMIT_NOTIFIED = False
-    if CLAUDE_CALLS_TODAY >= MAX_CLAUDE_CALLS_PER_DAY:
-        if not CLAUDE_LIMIT_NOTIFIED:
-            CLAUDE_LIMIT_NOTIFIED = True
-            logger.warning(f"⏸ Kunlik Claude chegarasi ({MAX_CLAUDE_CALLS_PER_DAY}) tugadi")
+    if AI_CALLS_DATE != now.date():
+        AI_CALLS_DATE = now.date()
+        AI_CALLS_TODAY = 0
+        AI_LIMIT_NOTIFIED = False
+    if AI_CALLS_TODAY >= MAX_AI_CALLS_PER_DAY:
+        if not AI_LIMIT_NOTIFIED:
+            AI_LIMIT_NOTIFIED = True
+            logger.warning(f"⏸ Kunlik {AI_NAME} chegarasi ({MAX_AI_CALLS_PER_DAY}) tugadi")
             send_telegram(
-                f"⏸ Bugungi Claude chegarasi ({MAX_CLAUDE_CALLS_PER_DAY} ta chaqiruv) tugadi.\n"
+                f"⏸ Bugungi {AI_NAME} chegarasi ({MAX_AI_CALLS_PER_DAY} ta chaqiruv) tugadi.\n"
                 "Yangi tahlil 00:00 UTC dan keyin. Ochiq pozitsiyalar kuzatilishda davom etadi."
             )
         return False
     return True
 
 
-def analyze_with_claude(market_data, position_size):
-    global CLAUDE_CALLS_TODAY, CLAUDE_PAUSED_UNTIL
+def analyze_with_ai(market_data, position_size):
+    global AI_CALLS_TODAY, AI_PAUSED_UNTIL, AI_LAST_CALL, AI_QUOTA_NOTIFIED_DATE
     try:
         symbol = market_data['symbol']
         prompt = f"""Sen professional Smart Money Futures trader. {symbol} uchun signal ber.
@@ -381,47 +401,100 @@ FAQAT JSON (O'zbek tilida), boshqa hech narsa yozmang:
     "risk_reward_ratio": float
 }}"""
 
-        CLAUDE_CALLS_TODAY += 1
-        response = requests.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={
-                "x-api-key": CLAUDE_API_KEY,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            json={
-                "model": "claude-sonnet-4-6",
-                "max_tokens": 600,
-                "messages": [{"role": "user", "content": prompt}]
-            },
-            timeout=30
-        )
+        # bepul limitga urilmaslik uchun chaqiruvlar orasida pauza
+        wait = AI_MIN_INTERVAL_SEC - (time.monotonic() - AI_LAST_CALL)
+        if wait > 0:
+            time.sleep(wait)
+        AI_LAST_CALL = time.monotonic()
+        AI_CALLS_TODAY += 1
 
-        if response.status_code == 200:
-            text = response.json()['content'][0]['text']
+        text, error = ask_gemini(prompt) if AI_PROVIDER == 'gemini' else ask_claude(prompt)
+        if text:
             json_start = text.find('{')
             json_end = text.rfind('}') + 1
             if json_start != -1 and json_end > json_start:
                 return json.loads(text[json_start:json_end])
+            logger.error(f"❌ {AI_NAME} javobida JSON yo'q ({symbol}): {text[:200]}")
+            return None
 
-        # Kredit tugagan bo'lsa: tahlilni pauza qilish va BITTA Telegram xabar
-        error_text = response.text
-        if 'credit balance is too low' in error_text or 'insufficient_quota' in error_text:
-            CLAUDE_PAUSED_UNTIL = datetime.utcnow() + timedelta(minutes=CREDIT_PAUSE_MIN)
-            send_telegram(
-                "⚠️ <b>DIQQAT: Claude API krediti tugadi!</b>\n\n"
-                f"Yangi tahlil {CREDIT_PAUSE_MIN} daqiqaga to'xtatildi, keyin bot o'zi qayta urinadi.\n"
-                "Ochiq pozitsiyalar kuzatilishda davom etadi.\n"
-                "console.anthropic.com/settings/billing da kredit soling."
-            )
-            logger.error("⚠️ Claude API krediti tugadi! Tahlil pauza qilindi.")
-
-        logger.error(f"❌ Claude API xatosi ({symbol}): {error_text[:200]}")
+        if error == 'quota':
+            # kredit yoki bepul limit tugadi: tahlilni pauza qilish, xabar kuniga bir marta
+            AI_PAUSED_UNTIL = datetime.utcnow() + timedelta(minutes=CREDIT_PAUSE_MIN)
+            logger.error(f"⚠️ {AI_NAME} limiti/krediti tugadi! Tahlil {CREDIT_PAUSE_MIN} daqiqaga pauza qilindi.")
+            if AI_QUOTA_NOTIFIED_DATE != datetime.utcnow().date():
+                AI_QUOTA_NOTIFIED_DATE = datetime.utcnow().date()
+                hint = ("Bepul Gemini kunlik limiti tugagan bo'lishi mumkin — ertaga o'zi tiklanadi "
+                        "yoki GEMINI_API_KEYS ga boshqa loyihadagi kalit qo'shing."
+                        if AI_PROVIDER == 'gemini' else
+                        "console.anthropic.com/settings/billing da kredit soling.")
+                send_telegram(
+                    f"⚠️ <b>DIQQAT: {AI_NAME} limiti tugadi!</b>\n\n"
+                    f"Yangi tahlil {CREDIT_PAUSE_MIN} daqiqaga to'xtatildi, keyin bot o'zi qayta urinadi.\n"
+                    f"Ochiq pozitsiyalar kuzatilishda davom etadi.\n{hint}"
+                )
+        else:
+            logger.error(f"❌ {AI_NAME} API xatosi ({symbol}): {error}")
         return None
 
     except Exception as e:
-        logger.error(f"❌ Claude analiz xatosi ({symbol}): {e}")
+        logger.error(f"❌ {AI_NAME} analiz xatosi ({symbol}): {e}")
         return None
+
+
+def ask_gemini(prompt):
+    """Gemini'ga so'rov. Kalitlar navbat bilan: biri limitga urilsa (429), keyingisi.
+    Qaytaradi (matn, None) yoki (None, 'quota' | xato matni)."""
+    global GEMINI_KEY_INDEX
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    body = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"},
+    }
+    tried_keys, busy_retries = 0, 0
+    while tried_keys < len(GEMINI_API_KEYS):
+        key = GEMINI_API_KEYS[GEMINI_KEY_INDEX % len(GEMINI_API_KEYS)]
+        r = requests.post(url, headers={"x-goog-api-key": key, "content-type": "application/json"},
+                          json=body, timeout=60)
+        if r.status_code == 200:
+            try:
+                parts = r.json()['candidates'][0]['content']['parts']
+                return "".join(p.get('text', '') for p in parts if not p.get('thought')), None
+            except (KeyError, IndexError, TypeError, ValueError):
+                return None, f"kutilmagan javob: {r.text[:200]}"
+        if r.status_code == 429:
+            GEMINI_KEY_INDEX += 1   # bu kalitning limiti tugadi — keyingisi
+            tried_keys += 1
+            continue
+        if r.status_code in (500, 503) and busy_retries < 2:
+            busy_retries += 1       # Google serveri band — biroz kutib qayta urinish
+            time.sleep(15 * busy_retries)
+            continue
+        return None, f"{r.status_code}: {r.text[:200]}"
+    return None, 'quota'
+
+
+def ask_claude(prompt):
+    """Claude'ga so'rov (pullik). Qaytaradi (matn, None) yoki (None, 'quota' | xato matni)."""
+    response = requests.post(
+        "https://api.anthropic.com/v1/messages",
+        headers={
+            "x-api-key": CLAUDE_API_KEY,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        },
+        json={
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 600,
+            "messages": [{"role": "user", "content": prompt}]
+        },
+        timeout=30
+    )
+    if response.status_code == 200:
+        return response.json()['content'][0]['text'], None
+    error_text = response.text
+    if 'credit balance is too low' in error_text or 'insufficient_quota' in error_text:
+        return None, 'quota'
+    return None, error_text[:200]
 
 
 # ─── POSITION MANAGEMENT ─────────────────────────────────────────────────────
@@ -462,12 +535,12 @@ def open_position(symbol, analysis, position_size, fallback_price):
         return False
 
     action = analysis['action']
-    # Kirish narxi Claude javobidan emas, hozirgi bozor narxidan olinadi
+    # Kirish narxi AI javobidan emas, hozirgi bozor narxidan olinadi
     try:
         entry = float(client.futures_symbol_ticker(symbol=symbol)['price'])
     except Exception:
         entry = float(fallback_price)
-    # Claude bergan entry/SL/TP ishlatilmaydi: model ularni noto'g'ri tomonga qo'yishi mumkin
+    # AI bergan entry/SL/TP ishlatilmaydi: model ularni noto'g'ri tomonga qo'yishi mumkin
     sl, tp = calc_levels(action, entry)
     exposure = position_size * LEVERAGE
     quantity = round(exposure / entry, 4)
@@ -597,13 +670,13 @@ def close_position(symbol, reason, exit_price):
 📊 {pos['type']}: ${entry:,.6f} → ${exit_price:,.6f}
 {'🟢' if pnl_amt > 0 else '🔴'} Natija: {net_pct:+.2f}% (${pnl_amt:+,.2f}, komissiya bilan)
 🕐 {pos['closed_at'][:19]} UTC
-📒 Claude sinovi: /hisobot
+📒 {AI_NAME} sinovi: /hisobot
 """
     send_telegram(msg)
     logger.info(f"{'✅' if won else '❌'} {symbol} yopildi: {reason} | {net_pct:+.2f}%")
 
 
-# ─── JURNAL (CLAUDE SINOVI) ───────────────────────────────────────────────────
+# ─── JURNAL (AI SINOVI) ────────────────────────────────────────────────────────
 
 def journal_row(t):
     outcome = t.get('outcome')
@@ -693,7 +766,7 @@ def wilson(wins, n, z=1.96):
 def journal_report():
     closed = [t for t in list(TRADES) if t.get('outcome') in ('TP', 'SL')]
     n, open_n = len(closed), len(ACTIVE_POSITIONS)
-    head = f"📒 <b>Claude sinovi — hisobot</b>\n{'━' * 30}\n"
+    head = f"📒 <b>{AI_NAME} sinovi — hisobot</b>\n{'━' * 30}\n"
     if n == 0:
         return head + (f"Hali yopilgan savdo yo'q (ochiq: {open_n}).\n"
                        f"Xulosa qilish uchun kamida {MIN_SAMPLE} ta yopilgan savdo kerak.")
@@ -705,9 +778,9 @@ def journal_report():
     if n < MIN_SAMPLE:
         verdict = f"⏳ Hali erta: {n}/{MIN_SAMPLE}. Xulosa qilish uchun kamida {MIN_SAMPLE} ta savdo kerak."
     elif lo > BREAKEVEN_WIN_PCT:
-        verdict = "✅ Claude tasodifiy tanlovdan aniq yaxshi — davom ettirishga arziydi."
+        verdict = f"✅ {AI_NAME} tasodifiy tanlovdan aniq yaxshi — davom ettirishga arziydi."
     elif hi < BREAKEVEN_WIN_PCT or (n >= 2 * MIN_SAMPLE and share < BREAKEVEN_WIN_PCT):
-        verdict = "❌ Claude foyda keltirmayapti — haqiqiy pul qo'yilmasin, botni to'xtatish ma'qul."
+        verdict = f"❌ {AI_NAME} foyda keltirmayapti — haqiqiy pul qo'yilmasin, botni to'xtatish ma'qul."
     elif share < BREAKEVEN_WIN_PCT:
         verdict = "⚠️ Hozircha zararda. Aniq bilish uchun yana kuting."
     else:
@@ -764,7 +837,7 @@ def send_daily_report():
 📌 Ochiq positionlar: {len(ACTIVE_POSITIONS)}"""
         send_telegram(msg)
 
-    # Claude sinovining umumiy holati va jurnal nusxasi (disk yo'qolsa ham nusxa chatda qoladi)
+    # AI sinovining umumiy holati va jurnal nusxasi (disk yo'qolsa ham nusxa chatda qoladi)
     if TRADES:
         send_telegram(journal_report())
         if os.path.exists(JOURNAL_PATH):
@@ -799,14 +872,14 @@ def analyze_and_open():
             break
         if symbol in ACTIVE_POSITIONS:
             continue
-        if not claude_budget_ok():
+        if not ai_budget_ok():
             break  # kunlik chegara tugadi yoki kredit pauzasi
 
         market_data = get_market_data(symbol)
         if not market_data:
             continue
 
-        analysis = analyze_with_claude(market_data, position_size)
+        analysis = analyze_with_ai(market_data, position_size)
         if not analysis:
             continue
 
@@ -838,7 +911,7 @@ def trading_loop():
     logger.info("🚀 Smart Money AI Futures Agent ishga tushdi!")
     logger.info(f"📋 Har siklda TOP {TOP_N} volatile coin tahlil qilinadi")
     logger.info(f"💰 Har savdoga: bo'sh balansning {BALANCE_PERCENT * 100:.0f}% | {LEVERAGE}x | Min confidence: {CONFIDENCE_THRESHOLD}%")
-    logger.info(f"⏰ Tahlil oralig'i: {ANALYSIS_INTERVAL_MIN} daqiqa | Claude chegarasi: kuniga {MAX_CLAUDE_CALLS_PER_DAY} ta")
+    logger.info(f"⏰ Tahlil oralig'i: {ANALYSIS_INTERVAL_MIN} daqiqa | {AI_NAME} ({GEMINI_MODEL if AI_PROVIDER == 'gemini' else 'claude-sonnet-4-6'}) chegarasi: kuniga {MAX_AI_CALLS_PER_DAY} ta")
 
     total, still_open = load_journal()
     logger.info(f"📒 Jurnal: {JOURNAL_PATH} | tiklandi: {total} ta savdo, ochiq: {still_open}")
@@ -846,17 +919,22 @@ def trading_loop():
     if total:
         journal_note += f"\n♻️ Jurnaldan tiklandi: {total} ta savdo (ochiq: {still_open})"
     if not JOURNAL_PERSISTENT:
-        journal_note += ("\n⚠️ Jurnal doimiy diskda emas (Railway'da Volume ulanmagan): bot qayta ishga tushsa "
-                         "jurnal yo'qoladi. Har kuni nusxasi shu chatga yuboriladi.")
+        journal_note += ("\n⚠️ Jurnal doimiy diskda emas (JOURNAL_PATH berilmagan): bot qayta ishga tushsa "
+                         "jurnal yo'qolishi mumkin. Har kuni nusxasi shu chatga yuboriladi.")
+    if PAPER_MODE:
+        size_note = (f"📝 Qog'oz rejimi: haqiqiy pul yo'q, har savdoga ${PAPER_BALANCE * BALANCE_PERCENT:.0f} "
+                     f"virtual marja ({LEVERAGE}x)")
+    else:
+        size_note = f"💰 Har savdoga: bo'sh balansning {BALANCE_PERCENT * 100:.0f}% ({LEVERAGE}x)"
 
     send_telegram(f"""
 🚀 <b>Smart Money AI Futures Agent ishga tushdi!</b>
 {'━' * 35}
 🔥 Har siklda TOP {TOP_N} volatile coin
-💰 Har savdoga: bo'sh balansning {BALANCE_PERCENT * 100:.0f}% ({LEVERAGE}x)
+{size_note}
 🎯 LONG va SHORT signallar
 ⏰ Bo'sh slot bo'lsa har {ANALYSIS_INTERVAL_MIN} daqiqada tahlil (pozitsiya yopilsa — darhol)
-🧮 Claude chegarasi: kuniga {MAX_CLAUDE_CALLS_PER_DAY} ta chaqiruv
+🧠 AI: {AI_NAME} | chegarasi: kuniga {MAX_AI_CALLS_PER_DAY} ta chaqiruv
 💪 Min confidence: {CONFIDENCE_THRESHOLD}%
 🛑 Stop Loss: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
 {journal_note}
@@ -878,7 +956,7 @@ def trading_loop():
                 monitor_positions()
 
             # Yangi tahlil: pozitsiya yopilganda darhol, aks holda bo'sh slot bo'lsa
-            # har ANALYSIS_INTERVAL_MIN daqiqada (oldin har ~4 daqiqada 20 ta Claude chaqiruvi bo'lardi)
+            # har ANALYSIS_INTERVAL_MIN daqiqada (oldin har ~4 daqiqada 20 ta AI chaqiruvi bo'lardi)
             just_closed = len(ACTIVE_POSITIONS) < prev_count
             if len(ACTIVE_POSITIONS) < MAX_POSITIONS and (just_closed or analysis_due()):
                 logger.info("🔄 Bo'sh slot bor → yangi tahlil boshlandi")
