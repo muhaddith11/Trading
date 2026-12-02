@@ -28,5 +28,15 @@ sudo cp "$APP/deploy/mtrade.service" /etc/systemd/system/mtrade.service
 sudo systemctl daemon-reload
 sudo systemctl enable -q mtrade
 sudo systemctl restart mtrade
+
+# Claude bilan yonma-yon sinov: /etc/mtrade-claude.env bo'lsa ikkinchi bot ham ishga tushadi
+if [ -f /etc/mtrade-claude.env ]; then
+  sudo chmod 600 /etc/mtrade-claude.env
+  sudo cp "$APP/deploy/mtrade-claude.service" /etc/systemd/system/mtrade-claude.service
+  sudo systemctl daemon-reload
+  sudo systemctl enable -q mtrade-claude
+  sudo systemctl restart mtrade-claude
+fi
 sleep 5
 systemctl --no-pager --lines=15 status mtrade || true
+if [ -f /etc/mtrade-claude.env ]; then systemctl --no-pager --lines=15 status mtrade-claude || true; fi
