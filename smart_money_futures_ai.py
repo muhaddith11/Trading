@@ -290,12 +290,41 @@ def get_free_balance():
         return 0
 
 
+_CRYPTO_PERPS = {'symbols': set(), 'at': 0.0}
+
+
+def crypto_perpetuals():
+    """Faqat oddiy kripto doimiy futures (.P): USDT-M, PERPETUAL, asosi COIN, savdo ochiq.
+    Aksiya/oltin/forex (TRADIFI_PERPETUAL), indekslar, premarket va
+    o'chirilayotgan coinlar kirmaydi. Ro'yxat 6 soatda bir yangilanadi."""
+    if not _CRYPTO_PERPS['symbols'] or time.monotonic() - _CRYPTO_PERPS['at'] > 6 * 3600:
+        try:
+            info = client.futures_exchange_info()
+            symbols = {
+                s['symbol'] for s in info.get('symbols', [])
+                if s.get('contractType') == 'PERPETUAL'
+                and s.get('underlyingType') == 'COIN'
+                and s.get('status') == 'TRADING'
+                and s.get('quoteAsset') == 'USDT'
+            }
+            if not symbols:
+                raise ValueError("bo'sh ro'yxat")
+            _CRYPTO_PERPS['symbols'] = symbols
+            _CRYPTO_PERPS['at'] = time.monotonic()
+        except Exception as e:
+            if not _CRYPTO_PERPS['symbols']:
+                raise
+            logger.warning(f"⚠️ Kripto ro'yxatini yangilab bo'lmadi, eskisi ishlatiladi: {e}")
+    return _CRYPTO_PERPS['symbols']
+
+
 def get_volatile_symbols(n=TOP_N):
     try:
+        allowed = crypto_perpetuals()
         tickers = client.futures_ticker()
         usdt_pairs = [
             t for t in tickers
-            if t['symbol'].endswith('USDT')
+            if t['symbol'] in allowed
             and float(t['quoteVolume']) > 5_000_000
         ]
         usdt_pairs.sort(key=lambda x: abs(float(x['priceChangePercent'])), reverse=True)
