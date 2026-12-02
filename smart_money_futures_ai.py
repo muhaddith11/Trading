@@ -8,6 +8,7 @@ import logging
 import requests
 import threading
 from datetime import datetime, timedelta, timezone
+import anthropic
 from binance.client import Client
 from binance.exceptions import BinanceAPIException
 
@@ -24,11 +25,34 @@ CHAT_ID = os.environ.get('CHAT_ID')
 CLAUDE_API_KEY = os.environ.get('CLAUDE_API_KEY')
 
 # Bepul AI: Google Gemini. Bir nechta kalitni vergul bilan berish mumkin — birining limiti tugasa keyingisiga o'tadi.
-# Gemini kaliti bo'lmasa, Claude (pullik) ishlatiladi.
 GEMINI_API_KEYS = [k.strip() for k in (os.environ.get('GEMINI_API_KEYS') or os.environ.get('GEMINI_API_KEY') or '').split(',') if k.strip()]
 GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
-AI_PROVIDER = 'gemini' if GEMINI_API_KEYS else 'claude'
-AI_NAME = 'Gemini' if AI_PROVIDER == 'gemini' else 'Claude'
+# Pullik AI: Claude. Model va fikrlash darajasi (low | medium | high) muhit o'zgaruvchisi bilan o'zgaradi.
+CLAUDE_MODEL = os.environ.get('CLAUDE_MODEL', 'claude-haiku-5-5')
+CLAUDE_EFFORT = os.environ.get('CLAUDE_EFFORT', 'medium')
+# AI_PROVIDER (gemini | claude) berilmasa: Gemini kaliti bo'lsa Gemini, aks holda Claude
+AI_PROVIDER = (os.environ.get('AI_PROVIDER') or ('gemini' if GEMINI_API_KEYS else 'claude')).strip().lower()
+AI_MODEL = GEMINI_MODEL if AI_PROVIDER == 'gemini' else CLAUDE_MODEL
+
+
+def _claude_name(model):
+    for family in ('haiku', 'sonnet', 'opus', 'fable'):
+        if family in model:
+            return f"Claude {family.capitalize()}"
+    return "Claude"
+
+
+AI_NAME = 'Gemini' if AI_PROVIDER == 'gemini' else _claude_name(CLAUDE_MODEL)
+
+# Bir chatga ikki bot (masalan Gemini va Claude) yozganda xabar boshida qaysi AI ekani ko'rinadi
+BOT_TAG = os.environ.get('BOT_TAG', AI_NAME).strip()
+# Bitta Telegram token bilan buyruqlarni faqat bitta jarayon o'qiy oladi (aks holda Telegram 409 xato beradi).
+# Yonma-yon ishlaydigan ikkinchi bot uchun TELEGRAM_COMMANDS=0 — u faqat xabar yuboradi.
+TELEGRAM_COMMANDS = os.environ.get('TELEGRAM_COMMANDS', '1').strip() != '0'
+# /hisobot, /status va /jurnal boshqa AI jurnallarini ham ko'rsatadi: "Nomi=/yo'l/fayl.csv;Nomi2=/yo'l2.csv"
+COMPARE_JOURNALS = [(name.strip(), path.strip()) for name, _, path in
+                    (item.partition('=') for item in (os.environ.get('COMPARE_JOURNALS') or '').split(';'))
+                    if name.strip() and path.strip()]
 
 # Binance kalitlari ixtiyoriy: bot order yubormaydi, narxlar esa ochiq. Kalit bo'lmasa — qog'oz rejimi:
 # har savdo PAPER_BALANCE ning 25% i bilan hisoblanadi (haqiqiy balans o'qilmaydi).
@@ -63,9 +87,17 @@ JOURNAL_FIELDS = ["id", "ochilgan_utc", "coin", "yonalish", "ishonch", "kirish",
                   "holat", "yopilgan_utc", "chiqish", "natija_marjaga_foiz", "sabab"]
 JOURNAL_LOCK = threading.Lock()
 
-if not all([TELEGRAM_TOKEN, CHAT_ID]) or not (GEMINI_API_KEYS or CLAUDE_API_KEY):
-    logger.error("❌ Environment variables to'liq emas! Kerak: TELEGRAM_TOKEN, CHAT_ID va GEMINI_API_KEYS (yoki CLAUDE_API_KEY)")
+if AI_PROVIDER not in ('gemini', 'claude'):
+    logger.error(f"❌ AI_PROVIDER noto'g'ri: {AI_PROVIDER!r} (gemini yoki claude bo'lishi kerak)")
     exit(1)
+_AI_KEY_VAR = 'GEMINI_API_KEYS' if AI_PROVIDER == 'gemini' else 'CLAUDE_API_KEY'
+if not all([TELEGRAM_TOKEN, CHAT_ID]) or not (GEMINI_API_KEYS if AI_PROVIDER == 'gemini' else CLAUDE_API_KEY):
+    logger.error(f"❌ Environment variables to'liq emas! Kerak: TELEGRAM_TOKEN, CHAT_ID va {_AI_KEY_VAR}")
+    exit(1)
+
+# SDK o'zi 429/5xx/uzilishda 2 marta qayta urinadi
+CLAUDE_CLIENT = (anthropic.Anthropic(api_key=CLAUDE_API_KEY, timeout=90.0, max_retries=2)
+                 if AI_PROVIDER == 'claude' else None)
 
 try:
     client = Client(API_KEY, API_SECRET)   # kalitsiz ham ishlaydi: narx va shamlar ochiq ma'lumot
@@ -93,6 +125,8 @@ GEMINI_KEY_INDEX = 0
 # ─── TELEGRAM ────────────────────────────────────────────────────────────────
 
 def send_telegram(msg, chat_id=None):
+    if BOT_TAG:
+        msg = f"<b>[{html.escape(BOT_TAG)}]</b>\n{msg.strip()}"
     try:
         url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
         requests.post(url, data={
@@ -104,7 +138,9 @@ def send_telegram(msg, chat_id=None):
         logger.error(f"❌ Telegram xatosi: {e}")
 
 
-def send_telegram_file(path, caption, chat_id=None):
+def send_telegram_file(path, caption, chat_id=None, tag=True):
+    if tag and BOT_TAG:
+        caption = f"[{BOT_TAG}] {caption}"
     try:
         url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendDocument"
         with open(path, 'rb') as f:
@@ -130,24 +166,10 @@ def handle_command(text, chat_id):
     text = text.strip().lower()
 
     if text == "/status":
-        if not ACTIVE_POSITIONS:
-            send_telegram("📭 Hozir ochiq position yo'q", chat_id)
-        else:
-            msg = "📊 <b>Ochiq Positionlar:</b>\n" + "━" * 30 + "\n"
-            for sym, pos in list(ACTIVE_POSITIONS.items()):
-                try:
-                    ticker = client.futures_symbol_ticker(symbol=sym)
-                    cur = float(ticker['price'])
-                    entry = pos['entry_price']
-                    pnl_pct = price_change_pct(pos, cur)
-                    pnl_amt = position_pnl_usd(pos, pnl_pct)
-                    emoji = "🟢" if pnl_amt > 0 else "🔴"
-                    msg += f"{emoji} <b>{sym}</b> ({pos['type']})\n"
-                    msg += f"   Entry: ${entry:,.4f} → Hozir: ${cur:,.4f}\n"
-                    msg += f"   PnL: {pnl_pct:+.2f}% (${pnl_amt:+,.2f})\n\n"
-                except Exception:
-                    msg += f"📌 {sym} ({pos['type']}) - ma'lumot olib bo'lmadi\n\n"
-            send_telegram(msg, chat_id)
+        parts = [positions_text(AI_NAME, list(ACTIVE_POSITIONS.values()))]
+        for name, trades in compare_trades():
+            parts.append(positions_text(name, [t for t in trades or [] if t['status'] == 'OPEN']))
+        send_telegram("\n\n".join(parts), chat_id)
 
     elif text == "/stats":
         closed = [t for t in TRADES if t.get('status') == 'CLOSED']
@@ -158,7 +180,7 @@ def handle_command(text, chat_id):
             losses = [t for t in closed if t['pnl'] <= 0]
             total_pnl = sum(t['pnl'] for t in closed)
             win_rate = len(wins) / len(closed) * 100
-            msg = f"""📈 <b>Trading Statistika</b>
+            msg = f"""📈 <b>{AI_NAME} — statistika</b>
 {'━' * 30}
 📊 Jami savdolar: {len(closed)}
 ✅ Wins: {len(wins)} | ❌ Losses: {len(losses)}
@@ -186,18 +208,46 @@ def handle_command(text, chat_id):
             send_telegram_file(JOURNAL_PATH, "📒 Signallar jurnali (Excel'da ochsa bo'ladi)", chat_id)
         else:
             send_telegram("📭 Jurnal hali bo'sh: birorta signal bo'lmagan", chat_id)
+        for name, path in COMPARE_JOURNALS:
+            if os.path.exists(path):
+                send_telegram_file(path, f"[{name}] 📒 Signallar jurnali", chat_id, tag=False)
+            else:
+                send_telegram(f"📭 {html.escape(name)} jurnali hali bo'sh: birorta signal bo'lmagan", chat_id)
 
     elif text == "/help":
+        everyone = " (barcha AI'lar)" if COMPARE_JOURNALS else ""
         msg = f"""🤖 <b>Bot buyruqlari:</b>
 ━━━━━━━━━━━━━━━━━━━━━
-/hisobot — {AI_NAME} sinovi: necha marta yutdi, xulosa
-/jurnal  — barcha signallar faylini yuborish
-/status  — ochiq positionlar
-/stats   — umumiy statistika
+/hisobot — AI sinovi{everyone}: necha marta yutdi, xulosa
+/jurnal  — signallar fayli{everyone}
+/status  — ochiq pozitsiyalar{everyone}
+/stats   — {AI_NAME} umumiy statistikasi
 /top     — hozirgi top coinlar
-/stop    — botni to'xtatish
+/stop    — {AI_NAME} botini to'xtatish
 /help    — yordam"""
         send_telegram(msg, chat_id)
+
+
+def positions_text(name, positions):
+    """Ochiq pozitsiyalar va hozirgi foyda/zarari"""
+    if not positions:
+        return f"📭 <b>{html.escape(name)}</b>: ochiq pozitsiya yo'q"
+    msg = f"📊 <b>{html.escape(name)} — ochiq pozitsiyalar:</b>\n" + "━" * 30 + "\n"
+    for pos in positions:
+        sym = pos['symbol']
+        try:
+            ticker = client.futures_symbol_ticker(symbol=sym)
+            cur = float(ticker['price'])
+            entry = pos['entry_price']
+            pnl_pct = price_change_pct(pos, cur)
+            pnl_amt = position_pnl_usd(pos, pnl_pct)
+            emoji = "🟢" if pnl_amt > 0 else "🔴"
+            msg += f"{emoji} <b>{sym}</b> ({pos['type']})\n"
+            msg += f"   Entry: ${entry:,.4f} → Hozir: ${cur:,.4f}\n"
+            msg += f"   PnL: {pnl_pct:+.2f}% (${pnl_amt:+,.2f})\n\n"
+        except Exception:
+            msg += f"📌 {sym} ({pos['type']}) - ma'lumot olib bo'lmadi\n\n"
+    return msg.rstrip()
 
 
 def telegram_listener():
@@ -417,18 +467,22 @@ FAQAT JSON (O'zbek tilida), boshqa hech narsa yozmang:
             logger.error(f"❌ {AI_NAME} javobida JSON yo'q ({symbol}): {text[:200]}")
             return None
 
-        if error == 'quota':
-            # kredit yoki bepul limit tugadi: tahlilni pauza qilish, xabar kuniga bir marta
+        if error in ('quota', 'auth'):
+            # kredit/bepul limit tugadi yoki kalit ishlamayapti: tahlilni pauza qilish, xabar kuniga bir marta
             AI_PAUSED_UNTIL = datetime.utcnow() + timedelta(minutes=CREDIT_PAUSE_MIN)
-            logger.error(f"⚠️ {AI_NAME} limiti/krediti tugadi! Tahlil {CREDIT_PAUSE_MIN} daqiqaga pauza qilindi.")
+            problem = "limiti tugadi" if error == 'quota' else "kaliti ishlamayapti"
+            logger.error(f"⚠️ {AI_NAME} {problem}! Tahlil {CREDIT_PAUSE_MIN} daqiqaga pauza qilindi.")
             if AI_QUOTA_NOTIFIED_DATE != datetime.utcnow().date():
                 AI_QUOTA_NOTIFIED_DATE = datetime.utcnow().date()
-                hint = ("Bepul Gemini kunlik limiti tugagan bo'lishi mumkin — ertaga o'zi tiklanadi "
-                        "yoki GEMINI_API_KEYS ga boshqa loyihadagi kalit qo'shing."
-                        if AI_PROVIDER == 'gemini' else
-                        "console.anthropic.com/settings/billing da kredit soling.")
+                if error == 'auth':
+                    hint = "Kalit noto'g'ri yoki o'chirilgan: serverdagi CLAUDE_API_KEY ni yangilang."
+                elif AI_PROVIDER == 'gemini':
+                    hint = ("Bepul Gemini kunlik limiti tugagan bo'lishi mumkin — ertaga o'zi tiklanadi "
+                            "yoki GEMINI_API_KEYS ga boshqa loyihadagi kalit qo'shing.")
+                else:
+                    hint = "Anthropic hisobida (Billing) kredit tugagan yoki oylik chegaraga yetilgan — kredit soling."
                 send_telegram(
-                    f"⚠️ <b>DIQQAT: {AI_NAME} limiti tugadi!</b>\n\n"
+                    f"⚠️ <b>DIQQAT: {AI_NAME} {problem}!</b>\n\n"
                     f"Yangi tahlil {CREDIT_PAUSE_MIN} daqiqaga to'xtatildi, keyin bot o'zi qayta urinadi.\n"
                     f"Ochiq pozitsiyalar kuzatilishda davom etadi.\n{hint}"
                 )
@@ -473,28 +527,50 @@ def ask_gemini(prompt):
     return None, 'quota'
 
 
+# Claude javobi shu shaklda bo'lishi kafolatlanadi (structured outputs) — prompt Gemini bilan bir xil
+SIGNAL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["LONG", "SHORT", "HOLD"]},
+        "confidence": {"type": "integer"},
+        "reason": {"type": "string"},
+        "entry_price": {"type": "number"},
+        "stop_loss": {"type": "number"},
+        "take_profit": {"type": "number"},
+        "risk_reward_ratio": {"type": "number"},
+    },
+    "required": ["action", "confidence", "reason", "entry_price", "stop_loss", "take_profit", "risk_reward_ratio"],
+    "additionalProperties": False,
+}
+
+
 def ask_claude(prompt):
-    """Claude'ga so'rov (pullik). Qaytaradi (matn, None) yoki (None, 'quota' | xato matni)."""
-    response = requests.post(
-        "https://api.anthropic.com/v1/messages",
-        headers={
-            "x-api-key": CLAUDE_API_KEY,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        },
-        json={
-            "model": "claude-sonnet-4-6",
-            "max_tokens": 600,
-            "messages": [{"role": "user", "content": prompt}]
-        },
-        timeout=30
-    )
-    if response.status_code == 200:
-        return response.json()['content'][0]['text'], None
-    error_text = response.text
-    if 'credit balance is too low' in error_text or 'insufficient_quota' in error_text:
-        return None, 'quota'
-    return None, error_text[:200]
+    """Claude'ga so'rov (pullik). Qaytaradi (matn, None) yoki (None, 'quota' | 'auth' | xato matni)."""
+    try:
+        response = CLAUDE_CLIENT.messages.create(
+            model=CLAUDE_MODEL,
+            max_tokens=8000,   # o'ylash ham shu chegaraga kiradi; to'lov faqat ishlatilgan token uchun
+            output_config={"effort": CLAUDE_EFFORT,
+                           "format": {"type": "json_schema", "schema": SIGNAL_SCHEMA}},
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
+        return None, 'auth'
+    except anthropic.RateLimitError:
+        return None, 'quota'   # SDK 2 marta qayta urindi; oylik xarajat chegarasi ham 429 qaytaradi
+    except anthropic.APIStatusError as e:
+        if e.status_code == 402 or 'credit balance' in str(e.message).lower():
+            return None, 'quota'
+        return None, f"{e.status_code}: {str(e.message)[:200]}"
+    except anthropic.APIConnectionError as e:
+        return None, f"ulanish xatosi: {e}"
+
+    if response.stop_reason == 'refusal':
+        return None, "Claude javob berishdan bosh tortdi (refusal)"
+    if response.stop_reason == 'max_tokens':
+        return None, "javob max_tokens da kesildi"
+    text = "".join(block.text for block in response.content if block.type == "text")
+    return (text, None) if text else (None, f"bo'sh javob (stop_reason={response.stop_reason})")
 
 
 # ─── POSITION MANAGEMENT ─────────────────────────────────────────────────────
@@ -716,6 +792,43 @@ def save_journal():
         logger.error(f"❌ Jurnal yozish xatosi: {e}")
 
 
+def parse_journal_rows(rows):
+    """Jurnal (CSV) qatorlaridan savdolar ro'yxati"""
+    trades = []
+    for r in rows:
+        opened = r['ochilgan_utc'].replace(' ', 'T')
+        t = {"id": int(r['id']), "timestamp": opened, "opened_at": opened, "symbol": r['coin'],
+             "type": r['yonalish'], "entry_price": float(r['kirish']), "stop_loss": float(r['stop']),
+             "take_profit": float(r['maqsad']), "confidence": float(r['ishonch']), "reason": r['sabab'],
+             "position_size": float(r['marja_usdt']), "pnl": 0.0}
+        if r['holat'] in ("YUTDI", "YUTQAZDI"):
+            t.update(status='CLOSED', outcome='TP' if r['holat'] == 'YUTDI' else 'SL',
+                     closed_at=r['yopilgan_utc'].replace(' ', 'T'), exit_price=float(r['chiqish']),
+                     result_margin_pct=float(r['natija_marjaga_foiz']))
+            t['pnl'] = t['result_margin_pct'] / 100 * t['position_size']
+        else:
+            t.update(status='OPEN', checked_until=first_minute_after(opened))
+        trades.append(t)
+    return trades
+
+
+def compare_trades():
+    """Yonma-yon ishlayotgan boshqa AI botlarining jurnallari (faqat o'qiladi).
+    Qaytaradi [(nomi, savdolar)]; jurnal hali yo'q yoki o'qib bo'lmasa savdolar None."""
+    result = []
+    for name, path in COMPARE_JOURNALS:
+        trades = None
+        try:
+            with open(path, newline='', encoding='utf-8-sig') as f:
+                trades = parse_journal_rows(csv.DictReader(f))
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            logger.error(f"❌ {name} jurnalini o'qib bo'lmadi ({path}): {e}")
+        result.append((name, trades))
+    return result
+
+
 def load_journal():
     """Ishga tushganda jurnaldan savdolarni va ochiq pozitsiyalarni tiklash. Qaytaradi (jami, ochiq)."""
     if TRADES:   # allaqachon xotirada: ikkinchi marta yuklab, savdolarni ikkilantirmaslik uchun
@@ -724,22 +837,7 @@ def load_journal():
         return 0, 0
     try:
         with open(JOURNAL_PATH, newline='', encoding='utf-8-sig') as f:
-            rows = list(csv.DictReader(f))
-        restored = []
-        for r in rows:
-            opened = r['ochilgan_utc'].replace(' ', 'T')
-            t = {"id": int(r['id']), "timestamp": opened, "opened_at": opened, "symbol": r['coin'],
-                 "type": r['yonalish'], "entry_price": float(r['kirish']), "stop_loss": float(r['stop']),
-                 "take_profit": float(r['maqsad']), "confidence": float(r['ishonch']), "reason": r['sabab'],
-                 "position_size": float(r['marja_usdt']), "pnl": 0.0}
-            if r['holat'] in ("YUTDI", "YUTQAZDI"):
-                t.update(status='CLOSED', outcome='TP' if r['holat'] == 'YUTDI' else 'SL',
-                         closed_at=r['yopilgan_utc'].replace(' ', 'T'), exit_price=float(r['chiqish']),
-                         result_margin_pct=float(r['natija_marjaga_foiz']))
-                t['pnl'] = t['result_margin_pct'] / 100 * t['position_size']
-            else:
-                t.update(status='OPEN', checked_until=first_minute_after(opened))
-            restored.append(t)
+            restored = parse_journal_rows(csv.DictReader(f))
     except Exception as e:
         # buzilgan faylni ustidan yozib yubormaslik uchun chetga olib qo'yamiz
         backup = f"{JOURNAL_PATH}.buzilgan-{datetime.utcnow():%Y%m%d%H%M%S}"
@@ -763,24 +861,29 @@ def wilson(wins, n, z=1.96):
     return (c - h) * 100, (c + h) * 100
 
 
-def journal_report():
-    closed = [t for t in list(TRADES) if t.get('outcome') in ('TP', 'SL')]
-    n, open_n = len(closed), len(ACTIVE_POSITIONS)
-    head = f"📒 <b>{AI_NAME} sinovi — hisobot</b>\n{'━' * 30}\n"
+def ai_report(name, trades):
+    """Bitta AI sinovining natijasi va xulosasi"""
+    closed = [t for t in trades if t.get('outcome') in ('TP', 'SL')]
+    n = len(closed)
+    open_n = sum(1 for t in trades if t.get('status') == 'OPEN')
+    head = f"📒 <b>{html.escape(name)} sinovi</b>"
+    starts = [s for s in (t.get('opened_at') or t.get('timestamp') for t in trades) if s]
+    if starts:
+        head += f" ({min(starts)[:10]} dan)"
+    head += "\n"
     if n == 0:
-        return head + (f"Hali yopilgan savdo yo'q (ochiq: {open_n}).\n"
-                       f"Xulosa qilish uchun kamida {MIN_SAMPLE} ta yopilgan savdo kerak.")
+        return head + f"Hali yopilgan savdo yo'q (ochiq: {open_n})."
     wins = sum(1 for t in closed if t['outcome'] == 'TP')
     share = wins / n * 100
     lo, hi = wilson(wins, n)
     money10 = sum(t['result_margin_pct'] for t in closed) / 100 * 10   # har savdoga 10$ marja
 
     if n < MIN_SAMPLE:
-        verdict = f"⏳ Hali erta: {n}/{MIN_SAMPLE}. Xulosa qilish uchun kamida {MIN_SAMPLE} ta savdo kerak."
+        verdict = f"⏳ Hali erta: {n}/{MIN_SAMPLE} — xulosaga kamida {MIN_SAMPLE} ta savdo kerak."
     elif lo > BREAKEVEN_WIN_PCT:
-        verdict = f"✅ {AI_NAME} tasodifiy tanlovdan aniq yaxshi — davom ettirishga arziydi."
+        verdict = f"✅ {name} tasodifiy tanlovdan aniq yaxshi — davom ettirishga arziydi."
     elif hi < BREAKEVEN_WIN_PCT or (n >= 2 * MIN_SAMPLE and share < BREAKEVEN_WIN_PCT):
-        verdict = f"❌ {AI_NAME} foyda keltirmayapti — haqiqiy pul qo'yilmasin, botni to'xtatish ma'qul."
+        verdict = f"❌ {name} foyda keltirmayapti — haqiqiy pul qo'yilmasin, botni to'xtatish ma'qul."
     elif share < BREAKEVEN_WIN_PCT:
         verdict = "⚠️ Hozircha zararda. Aniq bilish uchun yana kuting."
     else:
@@ -789,14 +892,20 @@ def journal_report():
     return head + f"""Yopilgan savdolar: {n} (ochiq: {open_n})
 ✅ Yutdi: {wins}   ❌ Yutqazdi: {n - wins}
 🎯 Yutish ulushi: {share:.1f}% (taxminan {lo:.0f}–{hi:.0f}% oralig'ida)
+💵 Har savdoga 10$ qo'yilganda jami: {money10:+.2f}$ (komissiya bilan)
+{html.escape(verdict)}"""
 
+
+def journal_report():
+    parts = [ai_report(AI_NAME, list(TRADES))]
+    for name, trades in compare_trades():
+        parts.append(ai_report(name, trades) if trades is not None
+                     else f"📒 <b>{html.escape(name)} sinovi</b>\nHali birorta signal yo'q.")
+    return "\n\n".join(parts) + f"""
+{'━' * 30}
 Taqqoslash uchun:
 • Tasodifiy tanlovda: {BASELINE_WIN_PCT:.1f}%
-• Zarar qilmaslik uchun kerak: {BREAKEVEN_WIN_PCT:.1f}%
-
-💵 Har savdoga 10$ qo'yilganda jami: {money10:+.2f}$ (komissiya bilan)
-{'━' * 30}
-{verdict}"""
+• Zarar qilmaslik uchun kerak: {BREAKEVEN_WIN_PCT:.1f}%"""
 
 
 # ─── DAILY REPORT ─────────────────────────────────────────────────────────────
@@ -911,7 +1020,7 @@ def trading_loop():
     logger.info("🚀 Smart Money AI Futures Agent ishga tushdi!")
     logger.info(f"📋 Har siklda TOP {TOP_N} volatile coin tahlil qilinadi")
     logger.info(f"💰 Har savdoga: bo'sh balansning {BALANCE_PERCENT * 100:.0f}% | {LEVERAGE}x | Min confidence: {CONFIDENCE_THRESHOLD}%")
-    logger.info(f"⏰ Tahlil oralig'i: {ANALYSIS_INTERVAL_MIN} daqiqa | {AI_NAME} ({GEMINI_MODEL if AI_PROVIDER == 'gemini' else 'claude-sonnet-4-6'}) chegarasi: kuniga {MAX_AI_CALLS_PER_DAY} ta")
+    logger.info(f"⏰ Tahlil oralig'i: {ANALYSIS_INTERVAL_MIN} daqiqa | {AI_NAME} ({AI_MODEL}) chegarasi: kuniga {MAX_AI_CALLS_PER_DAY} ta")
 
     total, still_open = load_journal()
     logger.info(f"📒 Jurnal: {JOURNAL_PATH} | tiklandi: {total} ta savdo, ochiq: {still_open}")
@@ -926,6 +1035,8 @@ def trading_loop():
                      f"virtual marja ({LEVERAGE}x)")
     else:
         size_note = f"💰 Har savdoga: bo'sh balansning {BALANCE_PERCENT * 100:.0f}% ({LEVERAGE}x)"
+    commands_note = ("📱 Buyruqlar: /help" if TELEGRAM_COMMANDS else
+                     "📱 Buyruqlarni asosiy bot qabul qiladi: /hisobot — barcha AI'lar natijasi")
 
     send_telegram(f"""
 🚀 <b>Smart Money AI Futures Agent ishga tushdi!</b>
@@ -934,16 +1045,17 @@ def trading_loop():
 {size_note}
 🎯 LONG va SHORT signallar
 ⏰ Bo'sh slot bo'lsa har {ANALYSIS_INTERVAL_MIN} daqiqada tahlil (pozitsiya yopilsa — darhol)
-🧠 AI: {AI_NAME} | chegarasi: kuniga {MAX_AI_CALLS_PER_DAY} ta chaqiruv
+🧠 AI: {AI_NAME} ({AI_MODEL}) | chegarasi: kuniga {MAX_AI_CALLS_PER_DAY} ta chaqiruv
 💪 Min confidence: {CONFIDENCE_THRESHOLD}%
 🛑 Stop Loss: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
 {journal_note}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-📱 Buyruqlar: /help""")
+{commands_note}""")
 
-    # Telegram listener alohida threadda
-    listener_thread = threading.Thread(target=telegram_listener, daemon=True)
-    listener_thread.start()
+    # Telegram listener alohida threadda (yonma-yon ikkinchi botda o'chiq — buyruqlarni asosiy bot o'qiydi)
+    if TELEGRAM_COMMANDS:
+        listener_thread = threading.Thread(target=telegram_listener, daemon=True)
+        listener_thread.start()
 
     while BOT_RUNNING:
         try:
