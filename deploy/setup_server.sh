@@ -20,7 +20,7 @@ python3 -m venv "$APP/.venv"
 mkdir -p "$DATA"
 
 if [ ! -f /etc/mtrade.env ]; then
-  echo "DIQQAT: /etc/mtrade.env yo'q — avval uni yarating (TELEGRAM_TOKEN, CHAT_ID, GEMINI_API_KEYS, JOURNAL_PATH)" >&2
+  echo "DIQQAT: /etc/mtrade.env yo'q — avval uni yarating (TELEGRAM_TOKEN, CHAT_ID, AI_PROVIDER, JOURNAL_PATH; deploy/mtrade.env.example ga qarang)" >&2
   exit 1
 fi
 sudo chmod 600 /etc/mtrade.env

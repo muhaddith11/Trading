@@ -1,5 +1,5 @@
 [Unit]
-Description=MTrade signal bot (Telegram + Gemini, qog'oz rejimi)
+Description=MTrade asosiy bot (Telegram buyruqlari; strategiya /etc/mtrade.env dagi AI_PROVIDER, qog'oz rejimi)
 After=network-online.target
 Wants=network-online.target
 
