@@ -8,6 +8,7 @@ import logging
 import requests
 import threading
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 import anthropic
 from binance.client import Client
 from binance.exceptions import BinanceAPIException
@@ -41,7 +42,11 @@ if AI_PROVIDER == 'qoida':
 RULE_MODE = AI_PROVIDER == 'rule'
 TAKER_EDGE = float(os.environ.get('TAKER_EDGE', '0.743'))
 RULE_EVERY_HOURS = 2       # tekshiruv nuqtalari: 00, 02, 04 … UTC (tadqiqotdagidek)
-RULE_WAIT_MIN = 10         # 5 daqiqalik ma'lumot kechiksa, nuqtadan keyin shuncha daqiqagacha qayta so'raladi
+RULE_WAIT_MIN = 10         # 5 daqiqalik sham kechiksa, nuqtadan keyin shuncha daqiqagacha qayta so'raladi
+RULE_SLOT_DELAY_SEC = 2    # bot nuqtadan shuncha soniya keyin uyg'onadi (sham yopilishiga vaqt)
+# Kirish tezligi muhim: 1 daqiqalik shamlar bilan sinovda soat boshidan +1 daqiqa kechikib kirish bir
+# savdoning o'rtacha natijasini ~0.7% (marjaga) kamaytirdi, +2 daqiqa — foydani yo'q qildi.
+# Soniyalik savdolarda (oxirgi 2 kun, 122 signal) birinchi daqiqadagi tushishning ~25–40% i 5–10 s da bo'lgan.
 RULE_HISTORY_WIN = "27–30%"
 RULE_HISTORY_PCT = 28      # Gemini'ga beriladigan tarixiy asos (shu qoida bilan SHORT yutish ulushi, %)
 # Qoida botiga Gemini ikkinchi fikr beradi (GEMINI_API_KEYS bo'lsa; RULE_GEMINI=0 — o'chiq).
@@ -668,14 +673,15 @@ def calc_levels(action, entry):
     return round(sl, 10), round(tp, 10)
 
 
-def open_position(symbol, analysis, position_size, fallback_price):
+def open_position(symbol, analysis, position_size, fallback_price, price=None):
+    """price — oldindan olingan bozor narxi (qoida boti hamma coin narxini bir so'rovda oladi)."""
     if symbol in ACTIVE_POSITIONS:
         return False
 
     action = analysis['action']
     # Kirish narxi AI javobidan emas, hozirgi bozor narxidan olinadi
     try:
-        entry = float(client.futures_symbol_ticker(symbol=symbol)['price'])
+        entry = float(price) if price else float(client.futures_symbol_ticker(symbol=symbol)['price'])
     except Exception as e:
         if fallback_price is None:
             logger.error(f"❌ {symbol} narxini olib bo'lmadi, pozitsiya ochilmadi: {e}")
@@ -1173,20 +1179,51 @@ def next_rule_slot_text(now):
     return f"{nxt:%H:%M} UTC (Toshkent {(nxt + timedelta(hours=5)):%H:%M})"
 
 
+# ulanishlar qayta ishlatiladi (har so'rovda yangi TLS ulanish ~0.3 s oladi)
+_KLINES_HTTP = requests.Session()
+_KLINES_HTTP.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=10))
+
+
 def taker_ratio(symbol, slot_ms):
-    """Nuqtagacha bo'lgan oxirgi 5 daqiqada bozor narxida sotib olingan / sotilgan hajm nisbati
-    (Binance ochiq ma'lumoti). Binance yozuvining vaqti — 5 daqiqaning boshi, shuning uchun
-    (nuqta − 5 daqiqa) yozuvi olinadi: u aynan nuqtada yopiladi, kirishdan keyingi ma'lumot ishlatilmaydi.
-    Ma'lumot hali e'lon qilinmagan bo'lsa None."""
-    target = slot_ms - 300_000
-    # bu so'rovda Binance startTime ni e'tiborsiz qoldiradi; endTime ishlaydi (shu vaqtdan oldingi yozuvlar)
-    r = requests.get("https://fapi.binance.com/futures/data/takerlongshortRatio",
-                     params={"symbol": symbol, "period": "5m", "endTime": slot_ms, "limit": 3}, timeout=10)
+    """Nuqtagacha bo'lgan oxirgi 5 daqiqada bozor narxida sotib olingan / sotilgan hajm nisbati.
+    Nuqtada yopilgan 5 daqiqalik shamdan hisoblanadi: taker xarid hajmi / (umumiy hajm − taker xarid).
+    Binance'ning tayyor nisbati (futures/data/takerlongshortRatio) xuddi shu hisob, lekin 1–2 daqiqa
+    kechikib chiqadi; sham esa nuqtadan 1–5 soniyada tayyor. Tarixiy sinovda 1 daqiqa kechikish foydani
+    yarmiga, 2 daqiqa — nolga tushirdi, shuning uchun shamdan olinadi (303 holatda qaror farqi 0 ta).
+    Sham hali yopilmagan bo'lsa None."""
+    if time.time() * 1000 < slot_ms + 1500:      # sham nuqtada yopiladi; oxirgi savdolar yetib kelsin
+        return None
+    # +2 s da hajm ba'zan 1–3% gacha to'ldirilmagan bo'ladi — qaror faqat chegaraga juda yaqin coinda o'zgarishi mumkin
+    r = _KLINES_HTTP.get("https://fapi.binance.com/fapi/v1/klines",
+                     params={"symbol": symbol, "interval": "5m", "startTime": slot_ms - 300_000, "limit": 1},
+                     timeout=10)
     r.raise_for_status()
-    for row in r.json():
-        if int(row['timestamp']) == target:
-            return float(row['buySellRatio'])
-    return None
+    rows = r.json()
+    if not rows or int(rows[0][0]) != slot_ms - 300_000:
+        return None
+    volume, buy = float(rows[0][5]), float(rows[0][9])
+    sell = volume - buy
+    return buy / sell if sell > 0 else 99.0     # sotuv yo'q — SHORT emas
+
+
+def _ratio_or_none(symbol, slot_ms):
+    try:
+        return taker_ratio(symbol, slot_ms)
+    except Exception as e:
+        logger.error(f"❌ {symbol} xarid/sotuv nisbatini olib bo'lmadi: {e}")
+        return None
+
+
+def loop_sleep_seconds(now=None):
+    """Asosiy sikl pauzasi. Qoida botida nuqtaga aniq uyg'onadi (nuqtadan RULE_SLOT_DELAY_SEC keyin),
+    sham hali yopilmagan coinlar bo'lsa tezroq qayta so'raydi; qolgan vaqtda — 60 s."""
+    if not RULE_MODE:
+        return 60
+    now = now or datetime.now(timezone.utc)
+    if RULE_PENDING:
+        return 5
+    nxt = rule_slot_ms(now) / 1000 + RULE_EVERY_HOURS * 3600 + RULE_SLOT_DELAY_SEC
+    return max(1.0, min(60.0, nxt - now.timestamp()))
 
 
 def rule_scan(now=None):
@@ -1215,17 +1252,26 @@ def rule_scan(now=None):
         RULE_PENDING = []
         return
 
+    # kirish narxi har soniyada muhim: nisbatlar bir vaqtda so'raladi, narxlar bitta so'rovda olinadi
+    todo = [s for s in RULE_PENDING if s not in ACTIVE_POSITIONS]
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        got = dict(zip(todo, ex.map(lambda s: _ratio_or_none(s, slot), todo)))
+    try:
+        prices = {p['symbol']: float(p['price']) for p in client.futures_symbol_ticker()}
+    except Exception as e:
+        logger.warning(f"⚠️ Narxlarni birdan olib bo'lmadi, har biri alohida olinadi: {e}")
+        prices = {}
+    delay = time.time() - slot / 1000
+    if any(v is not None and v <= TAKER_EDGE for v in got.values()):
+        logger.info(f"⏱ Kirish narxi nuqtadan {delay:.1f} s keyin olindi")
+
     waiting, ratios, opinions, opened = [], [], [], []
-    for symbol in RULE_PENDING:
+    for symbol in todo:
         if not BOT_RUNNING:
             break
         if symbol in ACTIVE_POSITIONS or len(ACTIVE_POSITIONS) >= MAX_POSITIONS:
             continue
-        try:
-            ratio = taker_ratio(symbol, slot)
-        except Exception as e:
-            logger.error(f"❌ {symbol} xarid/sotuv nisbatini olib bo'lmadi: {e}")
-            ratio = None
+        ratio = got.get(symbol)
         if ratio is None:
             waiting.append(symbol)    # keyingi daqiqada qayta so'raladi
             continue
@@ -1244,9 +1290,8 @@ def rule_scan(now=None):
                     if op['verdict'] == 'KIRMA':
                         logger.info(f"⛔ {symbol}: Gemini «KIRMA» dedi ({op['prob']:.0f}%) — savdo ochilmadi")
                         continue
-            if open_position(symbol, signal, position_size, None):
+            if open_position(symbol, signal, position_size, None, price=prices.get(symbol)):
                 opened.append(symbol)
-        time.sleep(0.2)
     RULE_PENDING = waiting
     if ratios:
         logger.info(f"📊 Xarid/sotuv (chegara {TAKER_EDGE}): {', '.join(ratios)}")
@@ -1466,6 +1511,11 @@ def trading_loop():
 
     while BOT_RUNNING:
         try:
+            if RULE_MODE:
+                # qoida boti faqat 2 soatlik nuqtalarda kiradi (stopdan keyin darhol qayta kirmaydi);
+                # sikl boshida — hisobot va pozitsiyalar tekshiruvi kirishni kechiktirmasin
+                rule_scan()
+
             send_daily_report()
 
             prev_count = len(ACTIVE_POSITIONS)
@@ -1475,8 +1525,6 @@ def trading_loop():
                 monitor_positions()
 
             if RULE_MODE:
-                # qoida boti faqat 2 soatlik nuqtalarda kiradi (stopdan keyin darhol qayta kirmaydi)
-                rule_scan()
                 if RULE_GEMINI:
                     send_gemini_digest()
             else:
@@ -1492,7 +1540,7 @@ def trading_loop():
             total_pnl = sum(t['pnl'] for t in closed)
             logger.info(f"⏳ Ochiq: {len(ACTIVE_POSITIONS)}/{MAX_POSITIONS} | PnL: ${total_pnl:+,.2f} | Wins: {wins}/{len(closed)}")
 
-            time.sleep(60)  # Har 1 daqiqada pozitsiyalarni tekshir
+            time.sleep(loop_sleep_seconds())  # odatda har 1 daqiqada; qoida botida nuqtaga aniq uyg'onadi
 
         except Exception as e:
             logger.error(f"❌ Loop xatosi: {e}")
