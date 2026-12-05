@@ -49,6 +49,7 @@ RULE_HISTORY_PCT = 28      # Gemini'ga beriladigan tarixiy asos (shu qoida bilan
 # beradimi, solishtirib ko'rish uchun. GEMINI_FILTER=1: Gemini «KIRMA» desa savdo ochilmaydi.
 RULE_GEMINI = RULE_MODE and bool(GEMINI_API_KEYS) and os.environ.get('RULE_GEMINI', '1').strip() != '0'
 GEMINI_FILTER = RULE_GEMINI and os.environ.get('GEMINI_FILTER', '0').strip() == '1'
+GEMINI_DIGEST_HOURS = float(os.environ.get('GEMINI_DIGEST_HOURS', '5'))   # Gemini fikrlari xabari shuncha soatda bir
 AI_MODEL ={'gemini': GEMINI_MODEL, 'claude': CLAUDE_MODEL}.get(AI_PROVIDER, f"xarid/sotuv ≤ {TAKER_EDGE}")
 
 
@@ -148,6 +149,8 @@ AI_QUOTA_NOTIFIED_DATE = None
 GEMINI_KEY_INDEX = 0
 RULE_SLOT = None        # qoida boti oxirgi marta ko'rgan 2 soatlik nuqta (ms)
 RULE_PENDING = []       # shu nuqtada 5 daqiqalik ma'lumoti hali chiqmagan coinlar
+GEMINI_DIGEST = []      # hali yuborilmagan Gemini fikrlari: (nuqta ms, coin, fikr)
+GEMINI_DIGEST_AT = None # oxirgi Gemini xabari vaqti (UTC)
 
 
 # ─── TELEGRAM ────────────────────────────────────────────────────────────────
@@ -1262,7 +1265,7 @@ def rule_scan(now=None):
         if opinions:
             save_journal()
     if opinions:
-        send_gemini_summary(slot, opinions)
+        GEMINI_DIGEST.extend((slot, symbol, op) for symbol, op in opinions)   # 5 soatda bir yuboriladi
 
 
 def set_gemini(pos, op):
@@ -1344,18 +1347,40 @@ FAQAT JSON (o'zbek tilida), boshqa hech narsa yozma:
     return {"verdict": verdict, "prob": prob, "reason": reason}
 
 
-def send_gemini_summary(slot, opinions):
-    """Bitta nuqtadagi barcha Gemini fikrlari bitta xabarda (har savdoga alohida xabar emas)"""
-    at = datetime.fromtimestamp(slot / 1000, timezone.utc) + timedelta(hours=5)
-    lines = [f"🤖 <b>Gemini fikri</b> (Toshkent {at:%H:%M} dagi signallar)"]
-    for symbol, op in opinions:
-        mark = "✅ SHORT" if op['verdict'] == 'SHORT' else "⛔ kirma"
-        lines.append(f"{mark} <b>{symbol}</b> — ehtimol {op['prob']:.0f}%: {html.escape(op['reason'], quote=False)}")
+def send_gemini_digest(force=False):
+    """Gemini fikrlari yig'ilib, GEMINI_DIGEST_HOURS soatda bir marta bitta xabar bo'lib yuboriladi
+    (har 2 soatlik tekshiruvda emas). Xabar Telegram chegarasidan (4096 belgi) oshsa — bo'linadi."""
+    global GEMINI_DIGEST_AT
+    now = datetime.now(timezone.utc)
+    if GEMINI_DIGEST_AT is None:
+        GEMINI_DIGEST_AT = now          # birinchi xabar ishga tushgandan GEMINI_DIGEST_HOURS keyin
+    if not force and now - GEMINI_DIGEST_AT < timedelta(hours=GEMINI_DIGEST_HOURS):
+        return
+    GEMINI_DIGEST_AT = now
+    if not GEMINI_DIGEST:
+        return
+    items = list(GEMINI_DIGEST)
+    GEMINI_DIGEST.clear()
+    yes = sum(1 for _, _, op in items if op['verdict'] == 'SHORT')
+    head = (f"🤖 <b>Gemini fikri</b> — oxirgi {GEMINI_DIGEST_HOURS:g} soat, {len(items)} ta signal\n"
+            f"✅ SHORT: {yes} ta | ⛔ kirma: {len(items) - yes} ta")
     if GEMINI_FILTER:
-        lines.append("ℹ️ Gemini «kirma» degan savdolar ochilmadi.")
+        foot = "ℹ️ Gemini «kirma» degan savdolar ochilmadi."
     else:
-        lines.append("ℹ️ Sinov: savdolar baribir ochildi. Gemini foyda beradimi — /hisobot da solishtiriladi.")
-    send_telegram("\n".join(lines))
+        foot = "ℹ️ Sinov: savdolar baribir ochildi. Gemini foyda beradimi — /hisobot da solishtiriladi."
+    lines = []
+    for slot, symbol, op in items:
+        at = datetime.fromtimestamp(slot / 1000, timezone.utc) + timedelta(hours=5)   # Toshkent vaqti
+        mark = "✅" if op['verdict'] == 'SHORT' else "⛔"
+        reason = op['reason'] if len(op['reason']) <= 160 else op['reason'][:157].rstrip() + "…"
+        lines.append(f"{at:%H:%M} {mark} <b>{symbol}</b> {op['prob']:.0f}%: {html.escape(reason, quote=False)}")
+    chunk = head
+    for line in lines:
+        if len(chunk) + len(line) > 3700:
+            send_telegram(chunk)
+            chunk = "🤖 <b>Gemini fikri</b> (davomi)"
+        chunk += "\n" + line
+    send_telegram(chunk + "\n" + foot)
 
 
 def analysis_due():
@@ -1370,7 +1395,8 @@ def rule_ai_line():
         return f"🤖 Gemini ({GEMINI_MODEL}) har signalni tekshiradi: «kirma» desa savdo ochilmaydi"
     if RULE_GEMINI:
         return (f"🤖 Gemini ({GEMINI_MODEL}) har savdoga ikkinchi fikr beradi — faqat yoziladi, savdoga "
-                "ta'sir qilmaydi; foyda beradimi, /hisobot da solishtiriladi")
+                f"ta'sir qilmaydi; fikrlari {GEMINI_DIGEST_HOURS:g} soatda bitta xabar bo'lib keladi, "
+                "foyda beradimi — /hisobot da solishtiriladi")
     return "🧠 AI ishlatilmaydi — qarorni shu qoida qiladi"
 
 
@@ -1451,6 +1477,8 @@ def trading_loop():
             if RULE_MODE:
                 # qoida boti faqat 2 soatlik nuqtalarda kiradi (stopdan keyin darhol qayta kirmaydi)
                 rule_scan()
+                if RULE_GEMINI:
+                    send_gemini_digest()
             else:
                 # Yangi tahlil: pozitsiya yopilganda darhol, aks holda bo'sh slot bo'lsa
                 # har ANALYSIS_INTERVAL_MIN daqiqada (oldin har ~4 daqiqada 20 ta AI chaqiruvi bo'lardi)
