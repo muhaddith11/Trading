@@ -30,9 +30,20 @@ GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3.1-flash-lite')
 # Pullik AI: Claude. Model va fikrlash darajasi (low | medium | high) muhit o'zgaruvchisi bilan o'zgaradi.
 CLAUDE_MODEL = os.environ.get('CLAUDE_MODEL', 'claude-haiku-5-5')
 CLAUDE_EFFORT = os.environ.get('CLAUDE_EFFORT', 'medium')
-# AI_PROVIDER (gemini | claude) berilmasa: Gemini kaliti bo'lsa Gemini, aks holda Claude
+# AI_PROVIDER (gemini | claude | rule) berilmasa: Gemini kaliti bo'lsa Gemini, aks holda Claude
 AI_PROVIDER = (os.environ.get('AI_PROVIDER') or ('gemini' if GEMINI_API_KEYS else 'claude')).strip().lower()
-AI_MODEL = GEMINI_MODEL if AI_PROVIDER == 'gemini' else CLAUDE_MODEL
+if AI_PROVIDER == 'qoida':
+    AI_PROVIDER = 'rule'
+# Qoida rejimi (AI_PROVIDER=rule): AI ishlatilmaydi, faqat SHORT. 2026-12 tadqiqoti (~94 ming holat,
+# 2025-11..2026-11): sakrayotgan coinda soat boshigacha oxirgi 5 daqiqada bozor narxidagi xarid/sotuv
+# hajmi nisbati ≤ 0.743 bo'lsa (sotuvchilar ustun), SHORT 3% stop / 10% maqsad bilan 27–30% hollarda
+# yutgan; tasodifiy SHORT 23–24%, LONG esa hech bir davrda ishlamagan.
+RULE_MODE = AI_PROVIDER == 'rule'
+TAKER_EDGE = float(os.environ.get('TAKER_EDGE', '0.743'))
+RULE_EVERY_HOURS = 2       # tekshiruv nuqtalari: 00, 02, 04 … UTC (tadqiqotdagidek)
+RULE_WAIT_MIN = 10         # 5 daqiqalik ma'lumot kechiksa, nuqtadan keyin shuncha daqiqagacha qayta so'raladi
+RULE_HISTORY_WIN = "27–30%"
+AI_MODEL = {'gemini': GEMINI_MODEL, 'claude': CLAUDE_MODEL}.get(AI_PROVIDER, f"xarid/sotuv ≤ {TAKER_EDGE}")
 
 
 def _claude_name(model):
@@ -42,7 +53,7 @@ def _claude_name(model):
     return "Claude"
 
 
-AI_NAME = 'Gemini' if AI_PROVIDER == 'gemini' else _claude_name(CLAUDE_MODEL)
+AI_NAME = {'gemini': 'Gemini', 'rule': 'SHORT qoidasi'}.get(AI_PROVIDER) or _claude_name(CLAUDE_MODEL)
 
 # Bir chatga ikki bot (masalan Gemini va Claude) yozganda xabar boshida qaysi AI ekani ko'rinadi
 BOT_TAG = os.environ.get('BOT_TAG', AI_NAME).strip()
@@ -65,7 +76,9 @@ STOP_LOSS_PERCENT = 3
 TAKE_PROFIT_PERCENT = 10
 CONFIDENCE_THRESHOLD = 75
 BALANCE_PERCENT = 0.25  # Har savdoga balansning 25%
-MAX_POSITIONS = 2       # Bir vaqtda max 2 ta ochiq pozitsiya
+# Bir vaqtda ochiq pozitsiyalar chegarasi: AI botda 2 ta; qoida botida har bir mos holat sinaladi
+# (tadqiqotdagidek), faqat bitta coinga ikkinchi marta kirilmaydi
+MAX_POSITIONS = int(os.environ.get('MAX_POSITIONS') or ('100' if RULE_MODE else '2'))
 
 # AI chaqiruvlarini cheklash (muhit o'zgaruvchilari orqali o'zgartirsa bo'ladi)
 ANALYSIS_INTERVAL_MIN = int(os.environ.get('ANALYSIS_INTERVAL_MIN', '120'))       # bo'sh slot bo'lsa ham, tahlillar orasida kamida shuncha daqiqa
@@ -83,16 +96,21 @@ MIN_SAMPLE = 100           # xulosa qilish uchun kamida shuncha yopilgan savdo
 _VOLUME_DIR = os.environ.get('RAILWAY_VOLUME_MOUNT_PATH')   # Railway Volume ulansa o'zi qo'yadi
 JOURNAL_PATH = os.environ.get('JOURNAL_PATH') or (os.path.join(_VOLUME_DIR, 'signals.csv') if _VOLUME_DIR else 'signals.csv')
 JOURNAL_PERSISTENT = bool(os.environ.get('JOURNAL_PATH') or _VOLUME_DIR)
+# xarid_sotuv — qoida boti kirgan paytdagi nisbat; stop_ijro_taxminiy — stop haqiqiy birjada qaysi narxda
+# bajarilishi mumkinligi (stop urilgan soniyadagi savdolardan taxmin). Eski jurnallarda bu ustunlar yo'q.
 JOURNAL_FIELDS = ["id", "ochilgan_utc", "coin", "yonalish", "ishonch", "kirish", "stop", "maqsad", "marja_usdt",
-                  "holat", "yopilgan_utc", "chiqish", "natija_marjaga_foiz", "sabab"]
+                  "holat", "yopilgan_utc", "chiqish", "natija_marjaga_foiz", "sabab", "xarid_sotuv",
+                  "stop_ijro_taxminiy"]
 JOURNAL_LOCK = threading.Lock()
 
-if AI_PROVIDER not in ('gemini', 'claude'):
-    logger.error(f"❌ AI_PROVIDER noto'g'ri: {AI_PROVIDER!r} (gemini yoki claude bo'lishi kerak)")
+if AI_PROVIDER not in ('gemini', 'claude', 'rule'):
+    logger.error(f"❌ AI_PROVIDER noto'g'ri: {AI_PROVIDER!r} (gemini, claude yoki rule bo'lishi kerak)")
     exit(1)
-_AI_KEY_VAR = 'GEMINI_API_KEYS' if AI_PROVIDER == 'gemini' else 'CLAUDE_API_KEY'
-if not all([TELEGRAM_TOKEN, CHAT_ID]) or not (GEMINI_API_KEYS if AI_PROVIDER == 'gemini' else CLAUDE_API_KEY):
-    logger.error(f"❌ Environment variables to'liq emas! Kerak: TELEGRAM_TOKEN, CHAT_ID va {_AI_KEY_VAR}")
+_AI_KEY_VAR = {'gemini': 'GEMINI_API_KEYS', 'claude': 'CLAUDE_API_KEY'}.get(AI_PROVIDER)
+_AI_KEY = {'gemini': GEMINI_API_KEYS, 'claude': CLAUDE_API_KEY}.get(AI_PROVIDER, True)   # qoida rejimiga kalit kerak emas
+if not all([TELEGRAM_TOKEN, CHAT_ID]) or not _AI_KEY:
+    need = "TELEGRAM_TOKEN, CHAT_ID" + (f" va {_AI_KEY_VAR}" if _AI_KEY_VAR else "")
+    logger.error(f"❌ Environment variables to'liq emas! Kerak: {need}")
     exit(1)
 
 # SDK o'zi 429/5xx/uzilishda 2 marta qayta urinadi
@@ -120,6 +138,8 @@ AI_PAUSED_UNTIL = None
 AI_LAST_CALL = 0.0
 AI_QUOTA_NOTIFIED_DATE = None
 GEMINI_KEY_INDEX = 0
+RULE_SLOT = None        # qoida boti oxirgi marta ko'rgan 2 soatlik nuqta (ms)
+RULE_PENDING = []       # shu nuqtada 5 daqiqalik ma'lumoti hali chiqmagan coinlar
 
 
 # ─── TELEGRAM ────────────────────────────────────────────────────────────────
@@ -212,7 +232,7 @@ def handle_command(text, chat_id):
             if os.path.exists(path):
                 send_telegram_file(path, f"[{name}] 📒 Signallar jurnali", chat_id, tag=False)
             else:
-                send_telegram(f"📭 {html.escape(name)} jurnali hali bo'sh: birorta signal bo'lmagan", chat_id)
+                send_telegram(f"📭 {html.escape(name, quote=False)} jurnali hali bo'sh: birorta signal bo'lmagan", chat_id)
 
     elif text == "/help":
         everyone = " (barcha AI'lar)" if COMPARE_JOURNALS else ""
@@ -231,8 +251,8 @@ def handle_command(text, chat_id):
 def positions_text(name, positions):
     """Ochiq pozitsiyalar va hozirgi foyda/zarari"""
     if not positions:
-        return f"📭 <b>{html.escape(name)}</b>: ochiq pozitsiya yo'q"
-    msg = f"📊 <b>{html.escape(name)} — ochiq pozitsiyalar:</b>\n" + "━" * 30 + "\n"
+        return f"📭 <b>{html.escape(name, quote=False)}</b>: ochiq pozitsiya yo'q"
+    msg = f"📊 <b>{html.escape(name, quote=False)} — ochiq pozitsiyalar:</b>\n" + "━" * 30 + "\n"
     for pos in positions:
         sym = pos['symbol']
         try:
@@ -318,7 +338,9 @@ def crypto_perpetuals():
     return _CRYPTO_PERPS['symbols']
 
 
-def get_volatile_symbols(n=TOP_N):
+def get_volatile_symbols(n=TOP_N, fallback=True):
+    """24 soatlik o'zgarishi (±) eng katta, hajmi $5M dan ortiq kripto futures.
+    Xato bo'lsa: fallback=True — yirik 5 coin, False — bo'sh ro'yxat (qoida boti tasodifiy coinga kirmasin)."""
     try:
         allowed = crypto_perpetuals()
         tickers = client.futures_ticker()
@@ -333,7 +355,7 @@ def get_volatile_symbols(n=TOP_N):
         return symbols
     except Exception as e:
         logger.error(f"❌ Volatile symbols xatosi: {e}")
-        return ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
+        return ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"] if fallback else []
 
 
 def calculate_rsi(prices, period=14):
@@ -643,7 +665,10 @@ def open_position(symbol, analysis, position_size, fallback_price):
     # Kirish narxi AI javobidan emas, hozirgi bozor narxidan olinadi
     try:
         entry = float(client.futures_symbol_ticker(symbol=symbol)['price'])
-    except Exception:
+    except Exception as e:
+        if fallback_price is None:
+            logger.error(f"❌ {symbol} narxini olib bo'lmadi, pozitsiya ochilmadi: {e}")
+            return False
         entry = float(fallback_price)
     # AI bergan entry/SL/TP ishlatilmaydi: model ularni noto'g'ri tomonga qo'yishi mumkin
     sl, tp = calc_levels(action, entry)
@@ -673,12 +698,18 @@ def open_position(symbol, analysis, position_size, fallback_price):
         "risk_reward": rr,
         "pnl": 0
     }
+    if analysis.get('taker_ratio') is not None:
+        position['taker_ratio'] = analysis['taker_ratio']
 
     ACTIVE_POSITIONS[symbol] = position
     TRADES.append(position)
     save_journal()
 
     emoji = "🔴" if action == "SHORT" else "🟢"
+    if position.get('taker_ratio') is not None:
+        signal_line = f"📉 Xarid/sotuv (oxirgi 5 daq): {position['taker_ratio']:.3f} ≤ {TAKER_EDGE}"
+    else:
+        signal_line = f"💪 Confidence: {analysis['confidence']:.0f}%"
     msg = f"""
 {emoji} <b>{action} SIGNAL: {symbol}</b>
 {'━' * 35}
@@ -688,7 +719,7 @@ def open_position(symbol, analysis, position_size, fallback_price):
 💰 Size: ${position_size} | Leverage: {LEVERAGE}x | Exposure: ${exposure:.2f}
 💸 Risk: ${risk:.2f}
 📈 R/R: {rr:.2f}
-💪 Confidence: {analysis['confidence']:.0f}%
+{signal_line}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 💡 {html.escape(reason)}
 🕐 {position['timestamp'][:19]}
@@ -719,10 +750,12 @@ def scan_minutes(pos):
             else:
                 gap_sl, gap_tp, sl_hit, tp_hit = o >= sl, o <= tp, h >= sl, l <= tp
             if gap_sl:
+                pos['stop_fill'] = o
                 return "STOP_LOSS", o, last_close      # narx sakrab SL ortida ochildi
             if gap_tp:
                 return "TAKE_PROFIT", o, last_close
             if sl_hit:
+                pos['stop_fill'] = estimate_stop_fill(pos, int(k[0]))
                 return "STOP_LOSS", sl, last_close     # bitta daqiqada ikkalasi bo'lsa ham SL (ehtiyotkor)
             if tp_hit:
                 return "TAKE_PROFIT", tp, last_close
@@ -731,6 +764,37 @@ def scan_minutes(pos):
             pos['checked_until'] = int(klines[-1][0])
             return None, None, last_close
         pos['checked_until'] = int(klines[-1][0]) + 60_000
+
+
+def estimate_stop_fill(pos, minute_ms):
+    """Stop haqiqiy birjada qaysi narxda bajarilardi — ehtiyotkor taxmin. Stop urilgan daqiqadagi savdolar
+    ichidan stop narxiga birinchi yetgani topiladi va undan keyingi 1 soniyadagi eng yomon narx olinadi
+    (stop bozor narxida bajariladi, tez harakatda narx stopdan o'tib ketadi). Xato bo'lsa None."""
+    is_long = pos['type'] == 'LONG'
+    sl = pos['stop_loss']
+    try:
+        cross_t, fill = None, None
+        params = {"symbol": pos['symbol'], "startTime": minute_ms, "endTime": minute_ms + 59_999, "limit": 1000}
+        for _ in range(30):
+            trades = client.futures_aggregate_trades(**params)
+            for tr in trades:
+                p, t = float(tr['p']), int(tr['T'])
+                if cross_t is None:
+                    if t > minute_ms + 59_999:
+                        return sl                      # shu daqiqada topilmadi — stop narxining o'zi
+                    if (p <= sl) if is_long else (p >= sl):
+                        cross_t, fill = t, p
+                elif t <= cross_t + 1000:
+                    fill = min(fill, p) if is_long else max(fill, p)
+                else:
+                    return fill
+            if len(trades) < 1000:
+                break
+            params = {"symbol": pos['symbol'], "fromId": int(trades[-1]['a']) + 1, "limit": 1000}
+        return fill if fill is not None else sl
+    except Exception as e:
+        logger.error(f"❌ {pos['symbol']} stop ijrosini taxmin qilib bo'lmadi: {e}")
+        return None
 
 
 def monitor_positions():
@@ -769,11 +833,16 @@ def close_position(symbol, reason, exit_price):
     save_journal()
 
     title = "✅ <b>MAQSADGA YETDI (TP)" if won else "❌ <b>STOP URILDI (SL)"
+    slip = stop_slip_pct(pos)
+    slip_line = ""
+    if slip is not None and not won:
+        slip_line = (f"\n🧾 Haqiqiy birjada taxminan ${pos['stop_fill']:,.6f} da yopilardi "
+                     f"(qo'shimcha {slip:.2f}% narx, marjaga {slip * LEVERAGE:.2f}%)")
     msg = f"""
 {title}: {symbol}</b>
 {'━' * 35}
 📊 {pos['type']}: ${entry:,.6f} → ${exit_price:,.6f}
-{'🟢' if pnl_amt > 0 else '🔴'} Natija: {net_pct:+.2f}% (${pnl_amt:+,.2f}, komissiya bilan)
+{'🟢' if pnl_amt > 0 else '🔴'} Natija: {net_pct:+.2f}% (${pnl_amt:+,.2f}, komissiya bilan){slip_line}
 🕐 {pos['closed_at'][:19]} UTC
 📒 {AI_NAME} sinovi: /hisobot
 """
@@ -782,6 +851,16 @@ def close_position(symbol, reason, exit_price):
 
 
 # ─── JURNAL (AI SINOVI) ────────────────────────────────────────────────────────
+
+def stop_slip_pct(t):
+    """Stopdagi taxminiy sirpanish: jurnaldagi chiqish narxidan taxminiy ijro qanchalik yomon, kirish narxiga
+    nisbatan %. Taxmin yo'q bo'lsa None."""
+    fill = t.get('stop_fill')
+    if fill in (None, '') or t.get('exit_price') in (None, ''):
+        return None
+    diff = (t['exit_price'] - fill) if t['type'] == 'LONG' else (fill - t['exit_price'])
+    return max(0.0, diff / t['entry_price'] * 100)
+
 
 def journal_row(t):
     outcome = t.get('outcome')
@@ -800,6 +879,8 @@ def journal_row(t):
         "chiqish": t.get('exit_price', ''),
         "natija_marjaga_foiz": f"{t['result_margin_pct']:.2f}" if outcome else '',
         "sabab": t.get('reason', ''),
+        "xarid_sotuv": f"{t['taker_ratio']:.4f}" if t.get('taker_ratio') is not None else '',
+        "stop_ijro_taxminiy": t['stop_fill'] if t.get('stop_fill') is not None else '',
     }
 
 
@@ -830,6 +911,10 @@ def parse_journal_rows(rows):
              "type": r['yonalish'], "entry_price": float(r['kirish']), "stop_loss": float(r['stop']),
              "take_profit": float(r['maqsad']), "confidence": float(r['ishonch']), "reason": r['sabab'],
              "position_size": float(r['marja_usdt']), "pnl": 0.0}
+        if r.get('xarid_sotuv'):          # eski jurnallarda bu ustunlar yo'q
+            t['taker_ratio'] = float(r['xarid_sotuv'])
+        if r.get('stop_ijro_taxminiy'):
+            t['stop_fill'] = float(r['stop_ijro_taxminiy'])
         if r['holat'] in ("YUTDI", "YUTQAZDI"):
             t.update(status='CLOSED', outcome='TP' if r['holat'] == 'YUTDI' else 'SL',
                      closed_at=r['yopilgan_utc'].replace(' ', 'T'), exit_price=float(r['chiqish']),
@@ -895,7 +980,7 @@ def ai_report(name, trades):
     closed = [t for t in trades if t.get('outcome') in ('TP', 'SL')]
     n = len(closed)
     open_n = sum(1 for t in trades if t.get('status') == 'OPEN')
-    head = f"📒 <b>{html.escape(name)} sinovi</b>"
+    head = f"📒 <b>{html.escape(name, quote=False)} sinovi</b>"
     starts = [s for s in (t.get('opened_at') or t.get('timestamp') for t in trades) if s]
     if starts:
         head += f" ({min(starts)[:10]} dan)"
@@ -918,10 +1003,17 @@ def ai_report(name, trades):
     else:
         verdict = "🟡 Zararsizlikdan biroz yuqori, lekin hali aniq emas — yana kuting."
 
+    slip_text = ""
+    slips = [s for s in (stop_slip_pct(t) for t in closed if t['outcome'] == 'SL') if s is not None]
+    if slips:
+        money_slip = money10 - sum(slips) * LEVERAGE / 100 * 10
+        slip_text = (f"\n🧾 Stoplarda taxminiy sirpanish: o'rtacha {sum(slips) / len(slips):.2f}% ({len(slips)} ta stop)"
+                     f"\n💵 Sirpanish hisobga olinsa: {money_slip:+.2f}$")
+
     return head + f"""Yopilgan savdolar: {n} (ochiq: {open_n})
 ✅ Yutdi: {wins}   ❌ Yutqazdi: {n - wins}
 🎯 Yutish ulushi: {share:.1f}% (taxminan {lo:.0f}–{hi:.0f}% oralig'ida)
-💵 Har savdoga 10$ qo'yilganda jami: {money10:+.2f}$ (komissiya bilan)
+💵 Har savdoga 10$ qo'yilganda jami: {money10:+.2f}$ (komissiya bilan){slip_text}
 {html.escape(verdict)}"""
 
 
@@ -929,11 +1021,12 @@ def journal_report():
     parts = [ai_report(AI_NAME, list(TRADES))]
     for name, trades in compare_trades():
         parts.append(ai_report(name, trades) if trades is not None
-                     else f"📒 <b>{html.escape(name)} sinovi</b>\nHali birorta signal yo'q.")
+                     else f"📒 <b>{html.escape(name, quote=False)} sinovi</b>\nHali birorta signal yo'q.")
+    history = f"\n• Tarixda SHORT qoidasi (2025-11..2026-11): {RULE_HISTORY_WIN}" if RULE_MODE else ""
     return "\n\n".join(parts) + f"""
 {'━' * 30}
 Taqqoslash uchun:
-• Tasodifiy tanlovda: {BASELINE_WIN_PCT:.1f}%
+• Tasodifiy tanlovda: {BASELINE_WIN_PCT:.1f}%{history}
 • Zarar qilmaslik uchun kerak: {BREAKEVEN_WIN_PCT:.1f}%"""
 
 
@@ -1038,6 +1131,87 @@ def analyze_and_open():
         time.sleep(3)
 
 
+# ─── QOIDA BOTI (AI_PROVIDER=rule) ─────────────────────────────────────────────
+
+def rule_slot_ms(now):
+    """Joriy 2 soatlik nuqta (00, 02, 04 … UTC) boshi, ms"""
+    start = now.replace(hour=now.hour - now.hour % RULE_EVERY_HOURS, minute=0, second=0, microsecond=0)
+    return int(start.timestamp() * 1000)
+
+
+def next_rule_slot_text(now):
+    nxt = datetime.fromtimestamp(rule_slot_ms(now) / 1000, timezone.utc) + timedelta(hours=RULE_EVERY_HOURS)
+    return f"{nxt:%H:%M} UTC (Toshkent {(nxt + timedelta(hours=5)):%H:%M})"
+
+
+def taker_ratio(symbol, slot_ms):
+    """Nuqtagacha bo'lgan oxirgi 5 daqiqada bozor narxida sotib olingan / sotilgan hajm nisbati
+    (Binance ochiq ma'lumoti). Binance yozuvining vaqti — 5 daqiqaning boshi, shuning uchun
+    (nuqta − 5 daqiqa) yozuvi olinadi: u aynan nuqtada yopiladi, kirishdan keyingi ma'lumot ishlatilmaydi.
+    Ma'lumot hali e'lon qilinmagan bo'lsa None."""
+    target = slot_ms - 300_000
+    # bu so'rovda Binance startTime ni e'tiborsiz qoldiradi; endTime ishlaydi (shu vaqtdan oldingi yozuvlar)
+    r = requests.get("https://fapi.binance.com/futures/data/takerlongshortRatio",
+                     params={"symbol": symbol, "period": "5m", "endTime": slot_ms, "limit": 3}, timeout=10)
+    r.raise_for_status()
+    for row in r.json():
+        if int(row['timestamp']) == target:
+            return float(row['buySellRatio'])
+    return None
+
+
+def rule_scan(now=None):
+    """Har 2 soatda: 24 soatda eng ko'p sakragan TOP 20 kripto ichidan sotuvchilar ustun bo'lganlariga SHORT.
+    Nuqtadan keyin RULE_WAIT_MIN daqiqa ichida ishlaydi; bot kechroq yongan bo'lsa keyingi nuqtani kutadi."""
+    global RULE_SLOT, RULE_PENDING, LAST_ANALYSIS_TIME
+    now = now or datetime.now(timezone.utc)
+    slot = rule_slot_ms(now)
+    minutes = (now.timestamp() * 1000 - slot) / 60_000
+    if slot != RULE_SLOT:
+        if minutes >= RULE_WAIT_MIN:
+            return
+        RULE_SLOT = slot
+        LAST_ANALYSIS_TIME = datetime.utcnow()
+        RULE_PENDING = get_volatile_symbols(TOP_N, fallback=False)
+    if not RULE_PENDING:
+        return
+    if minutes >= RULE_WAIT_MIN:
+        logger.warning(f"⚠️ 5 daqiqalik ma'lumot chiqmadi, o'tkazib yuborildi: {', '.join(RULE_PENDING)}")
+        RULE_PENDING = []
+        return
+
+    position_size = round(get_free_balance() * BALANCE_PERCENT, 2)
+    if position_size < 5:
+        logger.warning(f"⚠️ Balans juda kam: position size ${position_size}")
+        RULE_PENDING = []
+        return
+
+    waiting, ratios = [], []
+    for symbol in RULE_PENDING:
+        if not BOT_RUNNING:
+            break
+        if symbol in ACTIVE_POSITIONS or len(ACTIVE_POSITIONS) >= MAX_POSITIONS:
+            continue
+        try:
+            ratio = taker_ratio(symbol, slot)
+        except Exception as e:
+            logger.error(f"❌ {symbol} xarid/sotuv nisbatini olib bo'lmadi: {e}")
+            ratio = None
+        if ratio is None:
+            waiting.append(symbol)    # keyingi daqiqada qayta so'raladi
+            continue
+        ratios.append(f"{symbol} {ratio:.2f}")
+        if ratio <= TAKER_EDGE:
+            open_position(symbol, {
+                "action": "SHORT", "confidence": 0, "taker_ratio": ratio,
+                "reason": f"Sotuvchilar ustun: oxirgi 5 daqiqada xarid/sotuv = {ratio:.3f} (chegara {TAKER_EDGE})",
+            }, position_size, None)
+        time.sleep(0.2)
+    RULE_PENDING = waiting
+    if ratios:
+        logger.info(f"📊 Xarid/sotuv (chegara {TAKER_EDGE}): {', '.join(ratios)}")
+
+
 def analysis_due():
     """Oxirgi tahlildan beri ANALYSIS_INTERVAL_MIN o'tdimi"""
     if LAST_ANALYSIS_TIME is None:
@@ -1045,11 +1219,46 @@ def analysis_due():
     return datetime.utcnow() - LAST_ANALYSIS_TIME >= timedelta(minutes=ANALYSIS_INTERVAL_MIN)
 
 
+def startup_text(size_note, journal_note, commands_note):
+    if RULE_MODE:
+        return f"""
+🚀 <b>SHORT qoidasi boti ishga tushdi!</b>
+{'━' * 35}
+🔥 Har {RULE_EVERY_HOURS} soatda (00, 02, 04 … UTC) TOP {TOP_N} sakrayotgan coin tekshiriladi
+📉 Faqat SHORT: oxirgi 5 daqiqada bozor narxida xarid/sotuv ≤ {TAKER_EDGE} bo'lsa (sotuvchilar ustun)
+🧠 AI ishlatilmaydi — qarorni shu qoida qiladi
+{size_note}
+🛑 Stop Loss: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
+📊 Tarixda shu qoida {RULE_HISTORY_WIN} yutgan; zararsizlik uchun {BREAKEVEN_WIN_PCT:.1f}% kerak
+🧾 Har stopda haqiqiy birjadagi taxminiy sirpanish ham yoziladi
+⏰ Keyingi tekshiruv: {next_rule_slot_text(datetime.now(timezone.utc))}
+{journal_note}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+{commands_note}"""
+    return f"""
+🚀 <b>Smart Money AI Futures Agent ishga tushdi!</b>
+{'━' * 35}
+🔥 Har siklda TOP {TOP_N} volatile coin
+{size_note}
+🎯 LONG va SHORT signallar
+⏰ Bo'sh slot bo'lsa har {ANALYSIS_INTERVAL_MIN} daqiqada tahlil (pozitsiya yopilsa — darhol)
+🧠 AI: {AI_NAME} ({AI_MODEL}) | chegarasi: kuniga {MAX_AI_CALLS_PER_DAY} ta chaqiruv
+💪 Min confidence: {CONFIDENCE_THRESHOLD}%
+🛑 Stop Loss: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
+{journal_note}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+{commands_note}"""
+
+
 def trading_loop():
-    logger.info("🚀 Smart Money AI Futures Agent ishga tushdi!")
-    logger.info(f"📋 Har siklda TOP {TOP_N} volatile coin tahlil qilinadi")
-    logger.info(f"💰 Har savdoga: bo'sh balansning {BALANCE_PERCENT * 100:.0f}% | {LEVERAGE}x | Min confidence: {CONFIDENCE_THRESHOLD}%")
-    logger.info(f"⏰ Tahlil oralig'i: {ANALYSIS_INTERVAL_MIN} daqiqa | {AI_NAME} ({AI_MODEL}) chegarasi: kuniga {MAX_AI_CALLS_PER_DAY} ta")
+    if RULE_MODE:
+        logger.info(f"🚀 SHORT qoidasi boti ishga tushdi: har {RULE_EVERY_HOURS} soatda TOP {TOP_N}, "
+                    f"xarid/sotuv ≤ {TAKER_EDGE} → SHORT | {LEVERAGE}x | SL {STOP_LOSS_PERCENT}% TP {TAKE_PROFIT_PERCENT}%")
+    else:
+        logger.info("🚀 Smart Money AI Futures Agent ishga tushdi!")
+        logger.info(f"📋 Har siklda TOP {TOP_N} volatile coin tahlil qilinadi")
+        logger.info(f"💰 Har savdoga: bo'sh balansning {BALANCE_PERCENT * 100:.0f}% | {LEVERAGE}x | Min confidence: {CONFIDENCE_THRESHOLD}%")
+        logger.info(f"⏰ Tahlil oralig'i: {ANALYSIS_INTERVAL_MIN} daqiqa | {AI_NAME} ({AI_MODEL}) chegarasi: kuniga {MAX_AI_CALLS_PER_DAY} ta")
 
     total, still_open = load_journal()
     logger.info(f"📒 Jurnal: {JOURNAL_PATH} | tiklandi: {total} ta savdo, ochiq: {still_open}")
@@ -1067,19 +1276,7 @@ def trading_loop():
     commands_note = ("📱 Buyruqlar: /help" if TELEGRAM_COMMANDS else
                      "📱 Buyruqlarni asosiy bot qabul qiladi: /hisobot — barcha AI'lar natijasi")
 
-    send_telegram(f"""
-🚀 <b>Smart Money AI Futures Agent ishga tushdi!</b>
-{'━' * 35}
-🔥 Har siklda TOP {TOP_N} volatile coin
-{size_note}
-🎯 LONG va SHORT signallar
-⏰ Bo'sh slot bo'lsa har {ANALYSIS_INTERVAL_MIN} daqiqada tahlil (pozitsiya yopilsa — darhol)
-🧠 AI: {AI_NAME} ({AI_MODEL}) | chegarasi: kuniga {MAX_AI_CALLS_PER_DAY} ta chaqiruv
-💪 Min confidence: {CONFIDENCE_THRESHOLD}%
-🛑 Stop Loss: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
-{journal_note}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-{commands_note}""")
+    send_telegram(startup_text(size_note, journal_note, commands_note))
 
     # Telegram listener alohida threadda (yonma-yon ikkinchi botda o'chiq — buyruqlarni asosiy bot o'qiydi)
     if TELEGRAM_COMMANDS:
@@ -1096,12 +1293,16 @@ def trading_loop():
             if ACTIVE_POSITIONS:
                 monitor_positions()
 
-            # Yangi tahlil: pozitsiya yopilganda darhol, aks holda bo'sh slot bo'lsa
-            # har ANALYSIS_INTERVAL_MIN daqiqada (oldin har ~4 daqiqada 20 ta AI chaqiruvi bo'lardi)
-            just_closed = len(ACTIVE_POSITIONS) < prev_count
-            if len(ACTIVE_POSITIONS) < MAX_POSITIONS and (just_closed or analysis_due()):
-                logger.info("🔄 Bo'sh slot bor → yangi tahlil boshlandi")
-                analyze_and_open()
+            if RULE_MODE:
+                # qoida boti faqat 2 soatlik nuqtalarda kiradi (stopdan keyin darhol qayta kirmaydi)
+                rule_scan()
+            else:
+                # Yangi tahlil: pozitsiya yopilganda darhol, aks holda bo'sh slot bo'lsa
+                # har ANALYSIS_INTERVAL_MIN daqiqada (oldin har ~4 daqiqada 20 ta AI chaqiruvi bo'lardi)
+                just_closed = len(ACTIVE_POSITIONS) < prev_count
+                if len(ACTIVE_POSITIONS) < MAX_POSITIONS and (just_closed or analysis_due()):
+                    logger.info("🔄 Bo'sh slot bor → yangi tahlil boshlandi")
+                    analyze_and_open()
 
             closed = [t for t in TRADES if t.get('status') == 'CLOSED']
             wins = sum(1 for t in closed if t['pnl'] > 0)
