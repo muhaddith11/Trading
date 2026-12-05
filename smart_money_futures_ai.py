@@ -43,7 +43,13 @@ TAKER_EDGE = float(os.environ.get('TAKER_EDGE', '0.743'))
 RULE_EVERY_HOURS = 2       # tekshiruv nuqtalari: 00, 02, 04 … UTC (tadqiqotdagidek)
 RULE_WAIT_MIN = 10         # 5 daqiqalik ma'lumot kechiksa, nuqtadan keyin shuncha daqiqagacha qayta so'raladi
 RULE_HISTORY_WIN = "27–30%"
-AI_MODEL = {'gemini': GEMINI_MODEL, 'claude': CLAUDE_MODEL}.get(AI_PROVIDER, f"xarid/sotuv ≤ {TAKER_EDGE}")
+RULE_HISTORY_PCT = 28      # Gemini'ga beriladigan tarixiy asos (shu qoida bilan SHORT yutish ulushi, %)
+# Qoida botiga Gemini ikkinchi fikr beradi (GEMINI_API_KEYS bo'lsa; RULE_GEMINI=0 — o'chiq).
+# GEMINI_FILTER=0 (standart): fikr faqat yoziladi, savdo baribir ochiladi — 2–3 haftada Gemini foyda
+# beradimi, solishtirib ko'rish uchun. GEMINI_FILTER=1: Gemini «KIRMA» desa savdo ochilmaydi.
+RULE_GEMINI = RULE_MODE and bool(GEMINI_API_KEYS) and os.environ.get('RULE_GEMINI', '1').strip() != '0'
+GEMINI_FILTER = RULE_GEMINI and os.environ.get('GEMINI_FILTER', '0').strip() == '1'
+AI_MODEL ={'gemini': GEMINI_MODEL, 'claude': CLAUDE_MODEL}.get(AI_PROVIDER, f"xarid/sotuv ≤ {TAKER_EDGE}")
 
 
 def _claude_name(model):
@@ -54,6 +60,7 @@ def _claude_name(model):
 
 
 AI_NAME = {'gemini': 'Gemini', 'rule': 'SHORT qoidasi'}.get(AI_PROVIDER) or _claude_name(CLAUDE_MODEL)
+AI_CALLER = 'Gemini' if RULE_MODE else AI_NAME   # chaqiriladigan AI nomi (qoida botida — ikkinchi fikr beruvchi)
 
 # Bir chatga ikki bot (masalan Gemini va Claude) yozganda xabar boshida qaysi AI ekani ko'rinadi
 BOT_TAG = os.environ.get('BOT_TAG', AI_NAME).strip()
@@ -85,7 +92,7 @@ ANALYSIS_INTERVAL_MIN = int(os.environ.get('ANALYSIS_INTERVAL_MIN', '120'))     
 MAX_AI_CALLS_PER_DAY = int(os.environ.get('MAX_AI_CALLS_PER_DAY') or os.environ.get('MAX_CLAUDE_CALLS_PER_DAY') or '300')  # kunlik chegara (UTC kun)
 CREDIT_PAUSE_MIN = 60   # kredit/bepul limit tugasa, shuncha daqiqa AI'ga murojaat qilinmaydi
 # Bepul Gemini daqiqasiga ~10 so'rov qabul qiladi: chaqiruvlar orasida kamida shuncha soniya
-AI_MIN_INTERVAL_SEC = float(os.environ.get('AI_MIN_INTERVAL_SEC', '7' if AI_PROVIDER == 'gemini' else '0'))
+AI_MIN_INTERVAL_SEC = float(os.environ.get('AI_MIN_INTERVAL_SEC', '7' if AI_PROVIDER == 'gemini' or RULE_GEMINI else '0'))
 
 # AI sinovi: har bir signal va natijasi jurnalga (CSV) yoziladi.
 # Fayl doimiy diskda tursa (JOURNAL_PATH yoki Railway Volume), bot qayta ishga tushganda yo'qolmaydi.
@@ -98,9 +105,10 @@ JOURNAL_PATH = os.environ.get('JOURNAL_PATH') or (os.path.join(_VOLUME_DIR, 'sig
 JOURNAL_PERSISTENT = bool(os.environ.get('JOURNAL_PATH') or _VOLUME_DIR)
 # xarid_sotuv — qoida boti kirgan paytdagi nisbat; stop_ijro_taxminiy — stop haqiqiy birjada qaysi narxda
 # bajarilishi mumkinligi (stop urilgan soniyadagi savdolardan taxmin). Eski jurnallarda bu ustunlar yo'q.
+# gemini_qaror/ehtimol/sabab — qoida botida Gemini'ning ikkinchi fikri (SHORT yoki KIRMA, TP ehtimoli %).
 JOURNAL_FIELDS = ["id", "ochilgan_utc", "coin", "yonalish", "ishonch", "kirish", "stop", "maqsad", "marja_usdt",
                   "holat", "yopilgan_utc", "chiqish", "natija_marjaga_foiz", "sabab", "xarid_sotuv",
-                  "stop_ijro_taxminiy"]
+                  "stop_ijro_taxminiy", "gemini_qaror", "gemini_ehtimol", "gemini_sabab"]
 JOURNAL_LOCK = threading.Lock()
 
 if AI_PROVIDER not in ('gemini', 'claude', 'rule'):
@@ -446,9 +454,9 @@ def ai_budget_ok():
     if AI_CALLS_TODAY >= MAX_AI_CALLS_PER_DAY:
         if not AI_LIMIT_NOTIFIED:
             AI_LIMIT_NOTIFIED = True
-            logger.warning(f"⏸ Kunlik {AI_NAME} chegarasi ({MAX_AI_CALLS_PER_DAY}) tugadi")
+            logger.warning(f"⏸ Kunlik {AI_CALLER} chegarasi ({MAX_AI_CALLS_PER_DAY}) tugadi")
             send_telegram(
-                f"⏸ Bugungi {AI_NAME} chegarasi ({MAX_AI_CALLS_PER_DAY} ta chaqiruv) tugadi.\n"
+                f"⏸ Bugungi {AI_CALLER} chegarasi ({MAX_AI_CALLS_PER_DAY} ta chaqiruv) tugadi.\n"
                 "Yangi tahlil 00:00 UTC dan keyin. Ochiq pozitsiyalar kuzatilishda davom etadi."
             )
         return False
@@ -700,6 +708,8 @@ def open_position(symbol, analysis, position_size, fallback_price):
     }
     if analysis.get('taker_ratio') is not None:
         position['taker_ratio'] = analysis['taker_ratio']
+    if analysis.get('gemini'):
+        set_gemini(position, analysis['gemini'])
 
     ACTIVE_POSITIONS[symbol] = position
     TRADES.append(position)
@@ -708,6 +718,8 @@ def open_position(symbol, analysis, position_size, fallback_price):
     emoji = "🔴" if action == "SHORT" else "🟢"
     if position.get('taker_ratio') is not None:
         signal_line = f"📉 Xarid/sotuv (oxirgi 5 daq): {position['taker_ratio']:.3f} ≤ {TAKER_EDGE}"
+        if position.get('gemini_verdict'):
+            signal_line += f"\n🤖 Gemini: {position['gemini_verdict']}, ehtimol {position['gemini_prob']:.0f}%"
     else:
         signal_line = f"💪 Confidence: {analysis['confidence']:.0f}%"
     msg = f"""
@@ -881,6 +893,9 @@ def journal_row(t):
         "sabab": t.get('reason', ''),
         "xarid_sotuv": f"{t['taker_ratio']:.4f}" if t.get('taker_ratio') is not None else '',
         "stop_ijro_taxminiy": t['stop_fill'] if t.get('stop_fill') is not None else '',
+        "gemini_qaror": t.get('gemini_verdict', ''),
+        "gemini_ehtimol": f"{t['gemini_prob']:.0f}" if t.get('gemini_prob') is not None else '',
+        "gemini_sabab": t.get('gemini_reason', ''),
     }
 
 
@@ -915,6 +930,9 @@ def parse_journal_rows(rows):
             t['taker_ratio'] = float(r['xarid_sotuv'])
         if r.get('stop_ijro_taxminiy'):
             t['stop_fill'] = float(r['stop_ijro_taxminiy'])
+        if r.get('gemini_qaror'):
+            t.update(gemini_verdict=r['gemini_qaror'], gemini_reason=r.get('gemini_sabab') or '',
+                     gemini_prob=float(r['gemini_ehtimol']) if r.get('gemini_ehtimol') else None)
         if r['holat'] in ("YUTDI", "YUTQAZDI"):
             t.update(status='CLOSED', outcome='TP' if r['holat'] == 'YUTDI' else 'SL',
                      closed_at=r['yopilgan_utc'].replace(' ', 'T'), exit_price=float(r['chiqish']),
@@ -1009,6 +1027,14 @@ def ai_report(name, trades):
         money_slip = money10 - sum(slips) * LEVERAGE / 100 * 10
         slip_text = (f"\n🧾 Stoplarda taxminiy sirpanish: o'rtacha {sum(slips) / len(slips):.2f}% ({len(slips)} ta stop)"
                      f"\n💵 Sirpanish hisobga olinsa: {money_slip:+.2f}$")
+    gem = {v: [t for t in closed if t.get('gemini_verdict') == v] for v in ('SHORT', 'KIRMA')}
+    if gem['SHORT'] or gem['KIRMA']:
+        def part(ts):
+            if not ts:
+                return "0 ta"
+            w = sum(1 for t in ts if t['outcome'] == 'TP')
+            return f"{len(ts)} ta, yutdi {w / len(ts) * 100:.0f}%"
+        slip_text += f"\n🤖 Gemini «SHORT» degan: {part(gem['SHORT'])} | «kirma» degan: {part(gem['KIRMA'])}"
 
     return head + f"""Yopilgan savdolar: {n} (ochiq: {open_n})
 ✅ Yutdi: {wins}   ❌ Yutqazdi: {n - wins}
@@ -1186,7 +1212,7 @@ def rule_scan(now=None):
         RULE_PENDING = []
         return
 
-    waiting, ratios = [], []
+    waiting, ratios, opinions, opened = [], [], [], []
     for symbol in RULE_PENDING:
         if not BOT_RUNNING:
             break
@@ -1202,14 +1228,134 @@ def rule_scan(now=None):
             continue
         ratios.append(f"{symbol} {ratio:.2f}")
         if ratio <= TAKER_EDGE:
-            open_position(symbol, {
+            signal = {
                 "action": "SHORT", "confidence": 0, "taker_ratio": ratio,
                 "reason": f"Sotuvchilar ustun: oxirgi 5 daqiqada xarid/sotuv = {ratio:.3f} (chegara {TAKER_EDGE})",
-            }, position_size, None)
+            }
+            if GEMINI_FILTER:
+                # filtr rejimi: avval Gemini so'raladi; javob bo'lmasa qoida o'zi qaror qiladi
+                op = gemini_opinion(symbol, ratio)
+                if op:
+                    signal['gemini'] = op
+                    opinions.append((symbol, op))
+                    if op['verdict'] == 'KIRMA':
+                        logger.info(f"⛔ {symbol}: Gemini «KIRMA» dedi ({op['prob']:.0f}%) — savdo ochilmadi")
+                        continue
+            if open_position(symbol, signal, position_size, None):
+                opened.append(symbol)
         time.sleep(0.2)
     RULE_PENDING = waiting
     if ratios:
         logger.info(f"📊 Xarid/sotuv (chegara {TAKER_EDGE}): {', '.join(ratios)}")
+
+    if RULE_GEMINI and not GEMINI_FILTER:
+        # kuzatuv rejimi: savdolar qoida bo'yicha allaqachon ochildi (kirish narxi kechikmasin),
+        # endi har biriga Gemini fikri so'raladi va faqat jurnalga yoziladi
+        for symbol in opened:
+            pos = ACTIVE_POSITIONS.get(symbol)
+            if not pos or not BOT_RUNNING:
+                continue
+            op = gemini_opinion(symbol, pos['taker_ratio'])
+            if op:
+                set_gemini(pos, op)
+                opinions.append((symbol, op))
+        if opinions:
+            save_journal()
+    if opinions:
+        send_gemini_summary(slot, opinions)
+
+
+def set_gemini(pos, op):
+    pos['gemini_verdict'], pos['gemini_prob'], pos['gemini_reason'] = op['verdict'], op['prob'], op['reason']
+
+
+def gemini_opinion(symbol, ratio):
+    """Gemini'ning ikkinchi fikri qoida signaliga: {'verdict': 'SHORT'|'KIRMA', 'prob': 0–100, 'reason': str}.
+    Limit tugagan, ma'lumot yoki javob yo'q bo'lsa None (qoida boti Gemini'siz davom etadi)."""
+    global AI_CALLS_TODAY, AI_PAUSED_UNTIL, AI_LAST_CALL, AI_QUOTA_NOTIFIED_DATE
+    if not ai_budget_ok():
+        return None
+    md = get_market_data(symbol)
+    if not md:
+        return None
+    try:
+        ch24 = f"{float(client.futures_ticker(symbol=symbol)['priceChangePercent']):+.1f}%"
+    except Exception:
+        ch24 = "noma'lum"
+    try:
+        funding = f"{float(client.futures_mark_price(symbol=symbol)['lastFundingRate']) * 100:+.4f}%"
+    except Exception:
+        funding = "noma'lum"
+    price = md['current_price']
+    sl, tp = calc_levels('SHORT', price)
+    prompt = f"""Sen tajribali kripto futures treyderisan. Avtomatik qoida {symbol} bo'yicha SHORT ochdi/ochmoqchi.
+Sening vazifang — ikkinchi fikr berish.
+
+QOIDA NIMA DEYDI:
+- Bu coin 24 soatda eng ko'p o'zgargan TOP {TOP_N} ichida (24 soatlik o'zgarish: {ch24})
+- Oxirgi 5 daqiqada bozor narxida sotib olingan / sotilgan hajm nisbati {ratio:.3f} (≤ {TAKER_EDGE} — sotuvchilar ustun)
+- Tarixda (2025-11..2026-11, ~94 ming holat) shunday holatlarda SHORT taxminan {RULE_HISTORY_PCT}% hollarda
+  maqsadga yetgan; oddiy tanlovda 23–24%, LONG esa hech qachon ishlamagan
+
+SAVDO REJASI: SHORT, kirish ${price:,.6f}, stop +{STOP_LOSS_PERCENT}% (${sl:,.6f}),
+maqsad −{TAKE_PROFIT_PERCENT}% (${tp:,.6f}), {LEVERAGE}x. Zarar qilmaslik uchun kamida {BREAKEVEN_WIN_PCT:.1f}% yutish kerak.
+
+BOZOR MA'LUMOTI:
+4H: RSI {md['rsi_4h']:.1f} | hajm sakrashi {md['vol_spike_4h']:.2f}x | o'zgarish {md['price_change_4h']:+.2f}% |
+    oxirgi 12 soat eng yuqori ${md['highest_high_4h']:,.6f}, eng past ${md['lowest_low_4h']:,.6f}
+1H: RSI {md['rsi_1h']:.1f} | hajm sakrashi {md['vol_spike_1h']:.2f}x | o'zgarish {md['price_change_1h']:+.2f}%
+15M: RSI {md['rsi_15m']:.1f} | hajm sakrashi {md['vol_spike_15m']:.2f}x | o'zgarish {md['price_change_15m']:+.2f}%
+Funding (8 soatlik): {funding} (manfiy bo'lsa SHORT ochgan tomon funding to'laydi)
+
+SAVOL: narx avval {STOP_LOSS_PERCENT}% ko'tarilib stopga urilmasdan, {TAKE_PROFIT_PERCENT}% tushib maqsadga
+yetish ehtimoli qancha? Halol baholang: odatiy holat {RULE_HISTORY_PCT}% atrofida. {RULE_HISTORY_PCT}% dan
+aniq yuqori deb hisoblasang qaror "SHORT", aks holda "KIRMA".
+
+FAQAT JSON (o'zbek tilida), boshqa hech narsa yozma:
+{{"qaror": "SHORT" yoki "KIRMA", "ehtimol": 0-100, "sabab": "1-2 qisqa jumla"}}"""
+
+    wait = AI_MIN_INTERVAL_SEC - (time.monotonic() - AI_LAST_CALL)
+    if wait > 0:
+        time.sleep(wait)
+    AI_LAST_CALL = time.monotonic()
+    AI_CALLS_TODAY += 1
+    try:
+        text, error = ask_gemini(prompt)
+    except Exception as e:
+        text, error = None, str(e)
+    if not text:
+        if error == 'quota':
+            AI_PAUSED_UNTIL = datetime.utcnow() + timedelta(minutes=CREDIT_PAUSE_MIN)
+            if AI_QUOTA_NOTIFIED_DATE != datetime.utcnow().date():
+                AI_QUOTA_NOTIFIED_DATE = datetime.utcnow().date()
+                send_telegram(f"⚠️ Gemini bepul limiti tugadi. Qoida boti savdolarni Gemini fikrisiz davom "
+                              f"ettiradi, {CREDIT_PAUSE_MIN} daqiqadan keyin Gemini qayta so'raladi.")
+        logger.error(f"❌ Gemini fikri olinmadi ({symbol}): {error}")
+        return None
+    try:
+        data = json.loads(text[text.find('{'):text.rfind('}') + 1])
+        verdict = 'SHORT' if str(data.get('qaror', '')).strip().upper() == 'SHORT' else 'KIRMA'
+        prob = min(100.0, max(0.0, float(data.get('ehtimol', 0))))
+        reason = " ".join(str(data.get('sabab', '')).split())[:300]
+    except (ValueError, TypeError, AttributeError) as e:
+        logger.error(f"❌ Gemini javobini o'qib bo'lmadi ({symbol}): {e} | {text[:200]}")
+        return None
+    logger.info(f"🤖 Gemini {symbol}: {verdict} {prob:.0f}% — {reason}")
+    return {"verdict": verdict, "prob": prob, "reason": reason}
+
+
+def send_gemini_summary(slot, opinions):
+    """Bitta nuqtadagi barcha Gemini fikrlari bitta xabarda (har savdoga alohida xabar emas)"""
+    at = datetime.fromtimestamp(slot / 1000, timezone.utc) + timedelta(hours=5)
+    lines = [f"🤖 <b>Gemini fikri</b> (Toshkent {at:%H:%M} dagi signallar)"]
+    for symbol, op in opinions:
+        mark = "✅ SHORT" if op['verdict'] == 'SHORT' else "⛔ kirma"
+        lines.append(f"{mark} <b>{symbol}</b> — ehtimol {op['prob']:.0f}%: {html.escape(op['reason'], quote=False)}")
+    if GEMINI_FILTER:
+        lines.append("ℹ️ Gemini «kirma» degan savdolar ochilmadi.")
+    else:
+        lines.append("ℹ️ Sinov: savdolar baribir ochildi. Gemini foyda beradimi — /hisobot da solishtiriladi.")
+    send_telegram("\n".join(lines))
 
 
 def analysis_due():
@@ -1219,6 +1365,15 @@ def analysis_due():
     return datetime.utcnow() - LAST_ANALYSIS_TIME >= timedelta(minutes=ANALYSIS_INTERVAL_MIN)
 
 
+def rule_ai_line():
+    if GEMINI_FILTER:
+        return f"🤖 Gemini ({GEMINI_MODEL}) har signalni tekshiradi: «kirma» desa savdo ochilmaydi"
+    if RULE_GEMINI:
+        return (f"🤖 Gemini ({GEMINI_MODEL}) har savdoga ikkinchi fikr beradi — faqat yoziladi, savdoga "
+                "ta'sir qilmaydi; foyda beradimi, /hisobot da solishtiriladi")
+    return "🧠 AI ishlatilmaydi — qarorni shu qoida qiladi"
+
+
 def startup_text(size_note, journal_note, commands_note):
     if RULE_MODE:
         return f"""
@@ -1226,7 +1381,7 @@ def startup_text(size_note, journal_note, commands_note):
 {'━' * 35}
 🔥 Har {RULE_EVERY_HOURS} soatda (00, 02, 04 … UTC) TOP {TOP_N} sakrayotgan coin tekshiriladi
 📉 Faqat SHORT: oxirgi 5 daqiqada bozor narxida xarid/sotuv ≤ {TAKER_EDGE} bo'lsa (sotuvchilar ustun)
-🧠 AI ishlatilmaydi — qarorni shu qoida qiladi
+{rule_ai_line()}
 {size_note}
 🛑 Stop Loss: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
 📊 Tarixda shu qoida {RULE_HISTORY_WIN} yutgan; zararsizlik uchun {BREAKEVEN_WIN_PCT:.1f}% kerak
