@@ -43,7 +43,8 @@ RULE_MODE = AI_PROVIDER == 'rule'
 TAKER_EDGE = float(os.environ.get('TAKER_EDGE', '0.743'))
 RULE_EVERY_HOURS = 2       # tekshiruv nuqtalari: 00, 02, 04 … UTC (tadqiqotdagidek)
 RULE_WAIT_MIN = 10         # 5 daqiqalik sham kechiksa, nuqtadan keyin shuncha daqiqagacha qayta so'raladi
-RULE_SLOT_DELAY_SEC = 2    # bot nuqtadan shuncha soniya keyin uyg'onadi (sham yopilishiga vaqt)
+RULE_SLOT_DELAY_SEC = 4    # bot nuqtadan shuncha soniya keyin uyg'onadi: sham hajmi to'liq bo'lishiga vaqt
+# (o'lchov, 3×20 coin: +2 s da 6 tasida nisbat 1% dan ko'p farq qilgan (6.5% gacha), +3 s da 2 tasida, +4 s da 0)
 # Kirish tezligi muhim: 1 daqiqalik shamlar bilan sinovda soat boshidan +1 daqiqa kechikib kirish bir
 # savdoning o'rtacha natijasini ~0.7% (marjaga) kamaytirdi, +2 daqiqa — foydani yo'q qildi.
 # Soniyalik savdolarda (oxirgi 2 kun, 122 signal) birinchi daqiqadagi tushishning ~25–40% i 5–10 s da bo'lgan.
@@ -1193,7 +1194,6 @@ def taker_ratio(symbol, slot_ms):
     Sham hali yopilmagan bo'lsa None."""
     if time.time() * 1000 < slot_ms + 1500:      # sham nuqtada yopiladi; oxirgi savdolar yetib kelsin
         return None
-    # +2 s da hajm ba'zan 1–3% gacha to'ldirilmagan bo'ladi — qaror faqat chegaraga juda yaqin coinda o'zgarishi mumkin
     r = _KLINES_HTTP.get("https://fapi.binance.com/fapi/v1/klines",
                      params={"symbol": symbol, "interval": "5m", "startTime": slot_ms - 300_000, "limit": 1},
                      timeout=10)
@@ -1216,14 +1216,20 @@ def _ratio_or_none(symbol, slot_ms):
 
 def loop_sleep_seconds(now=None):
     """Asosiy sikl pauzasi. Qoida botida nuqtaga aniq uyg'onadi (nuqtadan RULE_SLOT_DELAY_SEC keyin),
-    sham hali yopilmagan coinlar bo'lsa tezroq qayta so'raydi; qolgan vaqtda — 60 s."""
+    sham hali yopilmagan coinlar bo'lsa tezroq qayta so'raydi; qolgan vaqtda — 60 s.
+    Sikl nuqtadan sal oldin aylanib, ishi nuqtadan o'tib ketsa ham joriy nuqta tekshirilmaguncha
+    60 s kutilmaydi (2026-12-06 10:00 da shu sabab 62 s kech kirilgan)."""
     if not RULE_MODE:
         return 60
     now = now or datetime.now(timezone.utc)
+    t = now.timestamp()
+    slot = rule_slot_ms(now) / 1000
     if RULE_PENDING:
-        return 5
-    nxt = rule_slot_ms(now) / 1000 + RULE_EVERY_HOURS * 3600 + RULE_SLOT_DELAY_SEC
-    return max(1.0, min(60.0, nxt - now.timestamp()))
+        return 2
+    if RULE_SLOT != rule_slot_ms(now) and t - slot < RULE_WAIT_MIN * 60:
+        return max(0.2, slot + RULE_SLOT_DELAY_SEC - t)     # joriy nuqta hali tekshirilmagan
+    left = slot + RULE_EVERY_HOURS * 3600 + RULE_SLOT_DELAY_SEC - t
+    return max(1.0, left if left <= 75 else 60.0)           # nuqtaga 75 s dan kam qolsa — to'g'ri unga
 
 
 def rule_scan(now=None):
@@ -1236,6 +1242,8 @@ def rule_scan(now=None):
     if slot != RULE_SLOT:
         if minutes >= RULE_WAIT_MIN:
             return
+        if now.timestamp() * 1000 - slot < RULE_SLOT_DELAY_SEC * 1000 - 100:   # 0.1 s — soat aniqligi uchun
+            return          # sham hali yopilmagan — sikl nuqtadan RULE_SLOT_DELAY_SEC keyin qayta chaqiradi
         RULE_SLOT = slot
         LAST_ANALYSIS_TIME = datetime.utcnow()
         RULE_PENDING = get_volatile_symbols(TOP_N, fallback=False)
