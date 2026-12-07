@@ -1,0 +1,16 @@
+[Unit]
+Description=MTrade signal bot — Gemini, faqat SHORT (qoida boti bilan yonma-yon sinov, qog'oz rejimi)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Trading
+EnvironmentFile=/etc/mtrade-gemini.env
+ExecStart=/home/ubuntu/Trading/.venv/bin/python -u smart_money_futures_ai.py
+# qulasa 30 soniyadan keyin qayta yonadi; /stop buyrug'i bilan to'xtasa — to'xtagancha qoladi
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
