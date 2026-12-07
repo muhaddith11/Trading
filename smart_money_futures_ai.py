@@ -56,6 +56,13 @@ RULE_HISTORY_PCT = 28      # Gemini'ga beriladigan tarixiy asos (shu qoida bilan
 RULE_GEMINI = RULE_MODE and bool(GEMINI_API_KEYS) and os.environ.get('RULE_GEMINI', '1').strip() != '0'
 GEMINI_FILTER = RULE_GEMINI and os.environ.get('GEMINI_FILTER', '0').strip() == '1'
 GEMINI_DIGEST_HOURS = float(os.environ.get('GEMINI_DIGEST_HOURS', '5'))   # Gemini fikrlari xabari shuncha soatda bir
+# Bozor filtri (2026-12-07 tadqiqoti, trading-backtest/market_state.py: ~14 ming qoida signali, 3 davr).
+# BTC oxirgi 24 soatda tushgan bo'lsa, sakrayotgan coinlarga SHORT eng yomon ishlagan (bozor qaytib
+# ko'tariladi). Faqat BTC 24 soatda ko'tarilganda ochilsa, bir savdoning o'rtacha natijasi (marjaga, 4x)
+# uchala davrda ham oshgan: +1.94→+2.80%, +2.34→+3.55%, +0.65→+1.03%; savdolar soni ~yarmiga tushadi.
+# MARKET_FILTER=0 — filtr o'chiq; MARKET_BTC24_MIN — chegara, % (standart 0: BTC ko'tarilgan bo'lsa).
+MARKET_FILTER = RULE_MODE and os.environ.get('MARKET_FILTER', '1').strip() != '0'
+MARKET_BTC24_MIN = float(os.environ.get('MARKET_BTC24_MIN', '0'))
 AI_MODEL ={'gemini': GEMINI_MODEL, 'claude': CLAUDE_MODEL}.get(AI_PROVIDER, f"xarid/sotuv ≤ {TAKER_EDGE}")
 
 
@@ -121,7 +128,7 @@ JOURNAL_PERSISTENT = bool(os.environ.get('JOURNAL_PATH') or _VOLUME_DIR)
 # gemini_qaror/ehtimol/sabab — qoida botida Gemini'ning ikkinchi fikri (SHORT yoki KIRMA, TP ehtimoli %).
 JOURNAL_FIELDS = ["id", "ochilgan_utc", "coin", "yonalish", "ishonch", "kirish", "stop", "maqsad", "marja_usdt",
                   "holat", "yopilgan_utc", "chiqish", "natija_marjaga_foiz", "sabab", "xarid_sotuv",
-                  "stop_ijro_taxminiy", "gemini_qaror", "gemini_ehtimol", "gemini_sabab"]
+                  "stop_ijro_taxminiy", "gemini_qaror", "gemini_ehtimol", "gemini_sabab", "btc_24soat_foiz"]
 JOURNAL_LOCK = threading.Lock()
 
 if AI_PROVIDER not in ('gemini', 'claude', 'rule'):
@@ -161,6 +168,7 @@ AI_QUOTA_NOTIFIED_DATE = None
 GEMINI_KEY_INDEX = 0
 RULE_SLOT = None        # qoida boti oxirgi marta ko'rgan 2 soatlik nuqta (ms)
 RULE_PENDING = []       # shu nuqtada 5 daqiqalik ma'lumoti hali chiqmagan coinlar
+RULE_MARKET = {}        # bozor holati: {'slot': nuqta ms, 'btc24': BTC ning oxirgi 24 soatdagi o'zgarishi, %}
 GEMINI_DIGEST = []      # hali yuborilmagan Gemini fikrlari: (nuqta ms, coin, fikr)
 GEMINI_DIGEST_AT = None # oxirgi Gemini xabari vaqti (UTC)
 
@@ -732,6 +740,8 @@ def open_position(symbol, analysis, position_size, fallback_price, price=None):
     }
     if analysis.get('taker_ratio') is not None:
         position['taker_ratio'] = analysis['taker_ratio']
+    if analysis.get('btc24') is not None:
+        position['btc24'] = analysis['btc24']
     if analysis.get('gemini'):
         set_gemini(position, analysis['gemini'])
 
@@ -742,6 +752,8 @@ def open_position(symbol, analysis, position_size, fallback_price, price=None):
     emoji = "🔴" if action == "SHORT" else "🟢"
     if position.get('taker_ratio') is not None:
         signal_line = f"📉 Xarid/sotuv (oxirgi 5 daq): {position['taker_ratio']:.3f} ≤ {TAKER_EDGE}"
+        if position.get('btc24') is not None:
+            signal_line += f"\n🌍 BTC oxirgi 24 soatda: {position['btc24']:+.2f}%"
         if position.get('gemini_verdict'):
             signal_line += f"\n🤖 Gemini: {position['gemini_verdict']}, ehtimol {position['gemini_prob']:.0f}%"
     else:
@@ -920,6 +932,7 @@ def journal_row(t):
         "gemini_qaror": t.get('gemini_verdict', ''),
         "gemini_ehtimol": f"{t['gemini_prob']:.0f}" if t.get('gemini_prob') is not None else '',
         "gemini_sabab": t.get('gemini_reason', ''),
+        "btc_24soat_foiz": f"{t['btc24']:.3f}" if t.get('btc24') is not None else '',
     }
 
 
@@ -954,6 +967,8 @@ def parse_journal_rows(rows):
             t['taker_ratio'] = float(r['xarid_sotuv'])
         if r.get('stop_ijro_taxminiy'):
             t['stop_fill'] = float(r['stop_ijro_taxminiy'])
+        if r.get('btc_24soat_foiz'):
+            t['btc24'] = float(r['btc_24soat_foiz'])
         if r.get('gemini_qaror'):
             t.update(gemini_verdict=r['gemini_qaror'], gemini_reason=r.get('gemini_sabab') or '',
                      gemini_prob=float(r['gemini_ehtimol']) if r.get('gemini_ehtimol') else None)
@@ -1228,6 +1243,42 @@ def _ratio_or_none(symbol, slot_ms):
         return None
 
 
+def btc_change_24h(slot_ms):
+    """BTC narxi oxirgi 24 soatda necha foiz o'zgardi — nuqtada yopilgan soatlik shamlardan, tadqiqotdagidek:
+    nuqtadagi narx (oxirgi yopilgan soat yopilishi) / 24 soat oldingi narx − 1. To'liq bo'lmasa None."""
+    r = _KLINES_HTTP.get("https://fapi.binance.com/fapi/v1/klines",
+                         params={"symbol": "BTCUSDT", "interval": "1h", "endTime": slot_ms - 1, "limit": 25},
+                         timeout=10)
+    r.raise_for_status()
+    rows = r.json()
+    if len(rows) != 25 or int(rows[-1][0]) != slot_ms - 3_600_000:
+        return None
+    return (float(rows[-1][4]) / float(rows[0][4]) - 1) * 100
+
+
+def _btc24_or_none(slot_ms):
+    try:
+        return btc_change_24h(slot_ms)
+    except Exception as e:
+        logger.error(f"❌ BTC 24 soatlik o'zgarishini olib bo'lmadi: {e}")
+        return None
+
+
+def market_allows_short(slot_ms):
+    """Bozor filtri: shu nuqtada SHORT ochish mumkinmi. BTC ma'lumoti olinmagan bo'lsa — filtrsiz (avvalgidek)."""
+    if not MARKET_FILTER or RULE_MARKET.get('slot') != slot_ms:
+        return True
+    return RULE_MARKET['btc24'] > MARKET_BTC24_MIN
+
+
+def market_line():
+    if not MARKET_FILTER:
+        return "🌍 Bozor filtri o'chiq"
+    rule = "ko'tarilgan" if MARKET_BTC24_MIN == 0 else f"{MARKET_BTC24_MIN:+g}% dan ko'p o'zgargan"
+    return (f"🌍 Bozor filtri: BTC oxirgi 24 soatda {rule} bo'lsagina SHORT ochiladi "
+            "(tarixda BTC tushgan paytda SHORT yomon ishlagan)")
+
+
 def loop_sleep_seconds(now=None):
     """Asosiy sikl pauzasi. Qoida botida nuqtaga aniq uyg'onadi (nuqtadan RULE_SLOT_DELAY_SEC keyin),
     sham hali yopilmagan coinlar bo'lsa tezroq qayta so'raydi; qolgan vaqtda — 60 s.
@@ -1276,8 +1327,17 @@ def rule_scan(now=None):
 
     # kirish narxi har soniyada muhim: nisbatlar bir vaqtda so'raladi, narxlar bitta so'rovda olinadi
     todo = [s for s in RULE_PENDING if s not in ACTIVE_POSITIONS]
+    need_btc = MARKET_FILTER and RULE_MARKET.get('slot') != slot
     with ThreadPoolExecutor(max_workers=10) as ex:
+        btc_job = ex.submit(_btc24_or_none, slot) if need_btc else None    # nisbatlar bilan bir vaqtda
         got = dict(zip(todo, ex.map(lambda s: _ratio_or_none(s, slot), todo)))
+        btc24 = btc_job.result() if btc_job else None
+    if need_btc:
+        if btc24 is None:
+            logger.warning("⚠️ BTC ma'lumoti yo'q — bu safar bozor filtrisiz")
+        else:
+            RULE_MARKET.update(slot=slot, btc24=btc24)
+    market_ok = market_allows_short(slot)
     try:
         prices = {p['symbol']: float(p['price']) for p in client.futures_symbol_ticker()}
     except Exception as e:
@@ -1287,7 +1347,8 @@ def rule_scan(now=None):
     if any(v is not None and v <= TAKER_EDGE for v in got.values()):
         logger.info(f"⏱ Kirish narxi nuqtadan {delay:.1f} s keyin olindi")
 
-    waiting, ratios, opinions, opened = [], [], [], []
+    waiting, ratios, opinions, opened, blocked = [], [], [], [], []
+    btc_now = RULE_MARKET.get('btc24') if RULE_MARKET.get('slot') == slot else None
     for symbol in todo:
         if not BOT_RUNNING:
             break
@@ -1299,8 +1360,11 @@ def rule_scan(now=None):
             continue
         ratios.append(f"{symbol} {ratio:.2f}")
         if ratio <= TAKER_EDGE:
+            if not market_ok:
+                blocked.append(symbol)      # bozor filtri: BTC 24 soatda tushgan — SHORT ochilmaydi
+                continue
             signal = {
-                "action": "SHORT", "confidence": 0, "taker_ratio": ratio,
+                "action": "SHORT", "confidence": 0, "taker_ratio": ratio, "btc24": btc_now,
                 "reason": f"Sotuvchilar ustun: oxirgi 5 daqiqada xarid/sotuv = {ratio:.3f} (chegara {TAKER_EDGE})",
             }
             if GEMINI_FILTER:
@@ -1316,7 +1380,14 @@ def rule_scan(now=None):
                 opened.append(symbol)
     RULE_PENDING = waiting
     if ratios:
-        logger.info(f"📊 Xarid/sotuv (chegara {TAKER_EDGE}): {', '.join(ratios)}")
+        logger.info(f"📊 Xarid/sotuv (chegara {TAKER_EDGE}): {', '.join(ratios)}"
+                    + (f" | BTC 24 soatda {btc_now:+.2f}%" if btc_now is not None else ""))
+    if blocked:
+        state = "tushgan" if btc_now < 0 else "deyarli o'zgarmagan"
+        logger.info(f"🌍 Bozor filtri: BTC 24 soatda {btc_now:+.2f}% — SHORT ochilmadi: {', '.join(blocked)}")
+        send_telegram(f"🌍 <b>Bozor filtri</b>: BTC oxirgi 24 soatda {btc_now:+.2f}% ({state}).\n"
+                      f"SHORT signali bor edi, lekin ochilmadi: {', '.join(blocked)}\n"
+                      f"ℹ️ Tarixda BTC tushgan paytda SHORT yomon ishlagan.")
 
     if RULE_GEMINI and not GEMINI_FILTER:
         # kuzatuv rejimi: savdolar qoida bo'yicha allaqachon ochildi (kirish narxi kechikmasin),
@@ -1474,6 +1545,7 @@ def startup_text(size_note, journal_note, commands_note):
 {'━' * 35}
 🔥 Har {RULE_EVERY_HOURS} soatda (00, 02, 04 … UTC) TOP {TOP_N} sakrayotgan coin tekshiriladi
 📉 Faqat SHORT: oxirgi 5 daqiqada bozor narxida xarid/sotuv ≤ {TAKER_EDGE} bo'lsa (sotuvchilar ustun)
+{market_line()}
 {rule_ai_line()}
 {size_note}
 🛑 Stop Loss: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
