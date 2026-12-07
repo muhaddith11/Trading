@@ -35,14 +35,16 @@ CLAUDE_EFFORT = os.environ.get('CLAUDE_EFFORT', 'medium')
 AI_PROVIDER = (os.environ.get('AI_PROVIDER') or ('gemini' if GEMINI_API_KEYS else 'claude')).strip().lower()
 if AI_PROVIDER == 'qoida':
     AI_PROVIDER = 'rule'
-# Qoida rejimi (AI_PROVIDER=rule): AI ishlatilmaydi, faqat SHORT. 2026-12 tadqiqoti (~94 ming holat,
-# 2025-11..2026-11): sakrayotgan coinda soat boshigacha oxirgi 5 daqiqada bozor narxidagi xarid/sotuv
-# hajmi nisbati ≤ 0.743 bo'lsa (sotuvchilar ustun), SHORT 3% stop / 10% maqsad bilan 27–30% hollarda
-# yutgan; tasodifiy SHORT 23–24%, LONG esa hech bir davrda ishlamagan.
+# Qoida rejimi (AI_PROVIDER=rule): AI ishlatilmaydi, faqat SHORT: sakrayotgan coinda soat boshigacha oxirgi
+# 5 daqiqada bozor narxidagi xarid/sotuv hajmi nisbati ≤ 0.743 bo'lsa (sotuvchilar ustun), SHORT 3% stop /
+# 10% maqsad. Dastlabki tadqiqotda 27–30% yutgan, lekin u xato edi: arxivdagi nisbat (metrics, create_time = t)
+# kirishdan KEYINGI 5 daqiqani ko'rgan. Jonli bot ko'radigan nisbat bilan (2026-12-07 qayta tekshiruv,
+# trading-backtest/NATIJALAR_7.md, ~94 ming holat, 2025-11..2026-11) qoida 23–24% yutadi, har savdo
+# −0.8…−1.6% marjaga — tasodifiy SHORT bilan bir xil, ustunlik yo'q. LONG esa hech bir davrda ishlamagan.
 # AI model rejimi (AI_PROVIDER=model): qoida botidek har 2 soatda TOP 20, faqat SHORT, lekin qarorni tarixdan
 # o'zi o'rgangan model (gradient boosting, train_short_model.py) qiladi: TP stopdan oldin urilish ehtimoli
-# o'qitish ma'lumotidagi eng yaxshi 5% chegarasidan yuqori bo'lsa SHORT. Tadqiqot (trading-backtest/model_check.py):
-# 2025-11..2026-08 da o'qitilib, ko'rilmagan 2026-09..11 da 36.3% yutish, bir savdo +3.44% marjaga, kuniga ~7 savdo.
+# o'qitish ma'lumotidagi eng yaxshi 5% chegarasidan yuqori bo'lsa SHORT. Jonli nisbat bilan qayta o'qitilgan;
+# ko'rilmagan davrlarda 30–32% yutish, har savdo −0.8% va +1.1% — foyda isbotlanmagan (NATIJALAR_7.md).
 MODEL_MODE = AI_PROVIDER == 'model'
 RULE_MODE = AI_PROVIDER in ('rule', 'model')     # 2 soatlik nuqtalar, faqat SHORT, AI chaqirilmaydi
 TAKER_EDGE = float(os.environ.get('TAKER_EDGE', '0.743'))
@@ -52,9 +54,10 @@ RULE_SLOT_DELAY_SEC = 4    # bot nuqtadan shuncha soniya keyin uyg'onadi: sham h
 # (o'lchov, 3×20 coin: +2 s da 6 tasida nisbat 1% dan ko'p farq qilgan (6.5% gacha), +3 s da 2 tasida, +4 s da 0)
 # Kirish tezligi muhim: 1 daqiqalik shamlar bilan sinovda soat boshidan +1 daqiqa kechikib kirish bir
 # savdoning o'rtacha natijasini ~0.7% (marjaga) kamaytirdi, +2 daqiqa — foydani yo'q qildi.
+# (Bu ham yuqoridagi xatoning izi: signal kirishdan keyingi sotuvlarni ko'rgani uchun tez kirish muhim tuyulgan.)
 # Soniyalik savdolarda (oxirgi 2 kun, 122 signal) birinchi daqiqadagi tushishning ~25–40% i 5–10 s da bo'lgan.
-RULE_HISTORY_WIN = "27–30%"
-RULE_HISTORY_PCT = 28      # Gemini'ga beriladigan tarixiy asos (shu qoida bilan SHORT yutish ulushi, %)
+RULE_HISTORY_WIN = "23–24%"
+RULE_HISTORY_PCT = 23      # Gemini'ga beriladigan tarixiy asos (shu qoida bilan SHORT yutish ulushi, %, jonli nisbat)
 # Qoida botiga Gemini ikkinchi fikr beradi (GEMINI_API_KEYS bo'lsa; RULE_GEMINI=0 — o'chiq).
 # GEMINI_FILTER=0 (standart): fikr faqat yoziladi, savdo baribir ochiladi — 2–3 haftada Gemini foyda
 # beradimi, solishtirib ko'rish uchun. GEMINI_FILTER=1: Gemini «KIRMA» desa savdo ochilmaydi.
@@ -62,10 +65,10 @@ RULE_GEMINI = (AI_PROVIDER == 'rule' and bool(GEMINI_API_KEYS)
                and os.environ.get('RULE_GEMINI', '1').strip() != '0')
 GEMINI_FILTER = RULE_GEMINI and os.environ.get('GEMINI_FILTER', '0').strip() == '1'
 GEMINI_DIGEST_HOURS = float(os.environ.get('GEMINI_DIGEST_HOURS', '5'))   # Gemini fikrlari xabari shuncha soatda bir
-# Bozor filtri (2026-12-07 tadqiqoti, trading-backtest/market_state.py: ~14 ming qoida signali, 3 davr).
-# BTC oxirgi 24 soatda tushgan bo'lsa, sakrayotgan coinlarga SHORT eng yomon ishlagan (bozor qaytib
-# ko'tariladi). Faqat BTC 24 soatda ko'tarilganda ochilsa, bir savdoning o'rtacha natijasi (marjaga, 4x)
-# uchala davrda ham oshgan: +1.94→+2.80%, +2.34→+3.55%, +0.65→+1.03%; savdolar soni ~yarmiga tushadi.
+# Bozor filtri (2026-12-07, trading-backtest/market_state.py; qayta tekshiruv btc_filter_honest.py — jonli nisbat).
+# BTC oxirgi 24 soatda tushgan bo'lsa, sakrayotgan coinlarga SHORT biroz yomonroq ishlagan: hamma SHORT
+# 21.6–23.4% / −1.6…−2.3% savdoga, BTC ko'tarilganda 23.4–24.2% / −1.0…−1.4% (uchala davrda). Filtr zararni
+# kamaytiradi, lekin foydaga chiqarmaydi. (Dastlabki +1.94→+2.80% kabi raqamlar xatoli nisbat bilan edi.)
 # MARKET_FILTER=0 — filtr o'chiq; MARKET_BTC24_MIN — chegara, % (standart 0: BTC ko'tarilgan bo'lsa).
 MARKET_FILTER = AI_PROVIDER == 'rule' and os.environ.get('MARKET_FILTER', '1').strip() != '0'
 MARKET_BTC24_MIN = float(os.environ.get('MARKET_BTC24_MIN', '0'))
@@ -1116,7 +1119,7 @@ def journal_report():
     if MODEL_MODE:
         history = f"\n• Tarixda AI model (ko'rilmagan davrlar): {MODEL_HISTORY_WIN}, foyda isbotlanmagan"
     elif RULE_MODE:
-        history = f"\n• Tarixda SHORT qoidasi (2025-11..2026-11): {RULE_HISTORY_WIN}"
+        history = f"\n• Tarixda SHORT qoidasi (2025-11..2026-11): {RULE_HISTORY_WIN} (tasodifiy bilan bir xil)"
     return "\n\n".join(parts) + f"""
 {'━' * 30}
 Taqqoslash uchun:
@@ -1305,7 +1308,7 @@ def market_line():
         return "🌍 Bozor filtri o'chiq"
     rule = "ko'tarilgan" if MARKET_BTC24_MIN == 0 else f"{MARKET_BTC24_MIN:+g}% dan ko'p o'zgargan"
     return (f"🌍 Bozor filtri: BTC oxirgi 24 soatda {rule} bo'lsagina SHORT ochiladi "
-            "(tarixda BTC tushgan paytda SHORT yomon ishlagan)")
+            "(tarixda BTC tushgan paytda SHORT biroz yomonroq ishlagan)")
 
 
 # ─── AI MODEL (AI_PROVIDER=model) ───────────────────────────────────────────────
@@ -1528,7 +1531,7 @@ def rule_scan(now=None):
         logger.info(f"🌍 Bozor filtri: BTC 24 soatda {btc_now:+.2f}% — SHORT ochilmadi: {', '.join(blocked)}")
         send_telegram(f"🌍 <b>Bozor filtri</b>: BTC oxirgi 24 soatda {btc_now:+.2f}% ({state}).\n"
                       f"SHORT signali bor edi, lekin ochilmadi: {', '.join(blocked)}\n"
-                      f"ℹ️ Tarixda BTC tushgan paytda SHORT yomon ishlagan.")
+                      f"ℹ️ Tarixda BTC tushgan paytda SHORT biroz yomonroq ishlagan.")
 
     if RULE_GEMINI and not GEMINI_FILTER:
         # kuzatuv rejimi: savdolar qoida bo'yicha allaqachon ochildi (kirish narxi kechikmasin),
@@ -1577,7 +1580,8 @@ QOIDA NIMA DEYDI:
 - Bu coin 24 soatda eng ko'p o'zgargan TOP {TOP_N} ichida (24 soatlik o'zgarish: {ch24})
 - Oxirgi 5 daqiqada bozor narxida sotib olingan / sotilgan hajm nisbati {ratio:.3f} (≤ {TAKER_EDGE} — sotuvchilar ustun)
 - Tarixda (2025-11..2026-11, ~94 ming holat) shunday holatlarda SHORT taxminan {RULE_HISTORY_PCT}% hollarda
-  maqsadga yetgan; oddiy tanlovda 23–24%, LONG esa hech qachon ishlamagan
+  maqsadga yetgan — oddiy tanlov bilan deyarli bir xil (23–24%), ya'ni qoidaning o'zi ustunlik bermaydi;
+  LONG esa hech qachon ishlamagan
 
 SAVDO REJASI: SHORT, kirish ${price:,.6f}, stop +{STOP_LOSS_PERCENT}% (${sl:,.6f}),
 maqsad −{TAKE_PROFIT_PERCENT}% (${tp:,.6f}), {LEVERAGE}x. Zarar qilmaslik uchun kamida {BREAKEVEN_WIN_PCT:.1f}% yutish kerak.
@@ -1704,7 +1708,7 @@ def startup_text(size_note, journal_note, commands_note):
 {rule_ai_line()}
 {size_note}
 🛑 Stop Loss: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
-📊 Tarixda shu qoida {RULE_HISTORY_WIN} yutgan; zararsizlik uchun {BREAKEVEN_WIN_PCT:.1f}% kerak
+📊 Tarixda shu qoida {RULE_HISTORY_WIN} yutgan — tasodifiy SHORT bilan deyarli bir xil; zararsizlik uchun {BREAKEVEN_WIN_PCT:.1f}% kerak
 🧾 Har stopda haqiqiy birjadagi taxminiy sirpanish ham yoziladi
 ⏰ Keyingi tekshiruv: {next_rule_slot_text(datetime.now(timezone.utc))}
 {journal_note}
