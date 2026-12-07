@@ -67,6 +67,12 @@ def _claude_name(model):
 
 
 AI_NAME = {'gemini': 'Gemini', 'rule': 'SHORT qoidasi'}.get(AI_PROVIDER) or _claude_name(CLAUDE_MODEL)
+# ONLY_SHORT=1 (AI botlarida): AI faqat SHORT yoki HOLD bera oladi, LONG ochilmaydi
+# (tadqiqotda LONG hech bir davrda ishlamagan). Qoida boti baribir faqat SHORT ochadi.
+ONLY_SHORT = not RULE_MODE and os.environ.get('ONLY_SHORT', '0').strip() == '1'
+if ONLY_SHORT:
+    AI_NAME += ' SHORT'
+OPEN_ACTIONS = ('SHORT',) if ONLY_SHORT else ('LONG', 'SHORT')
 AI_CALLER = 'Gemini' if RULE_MODE else AI_NAME   # chaqiriladigan AI nomi (qoida botida — ikkinchi fikr beruvchi)
 
 # Bir chatga ikki bot (masalan Gemini va Claude) yozganda xabar boshida qaysi AI ekani ko'rinadi
@@ -476,6 +482,15 @@ def analyze_with_ai(market_data, position_size):
     global AI_CALLS_TODAY, AI_PAUSED_UNTIL, AI_LAST_CALL, AI_QUOTA_NOTIFIED_DATE
     try:
         symbol = market_data['symbol']
+        if ONLY_SHORT:
+            direction_rules = (f"- Sen FAQAT SHORT ochasan, LONG berish mumkin emas\n"
+                               f"- Faqat narx {TAKE_PROFIT_PERCENT}% PASTGA tushishi ANIQ bo'lganda SHORT ber\n"
+                               f"- Agar {TAKE_PROFIT_PERCENT}% tushish ko'rinmasa (yoki narx ko'tarilayotgan bo'lsa) — HOLD ber")
+            action_choices = '"SHORT" yoki "HOLD"'
+        else:
+            direction_rules = (f"- Faqat narx {TAKE_PROFIT_PERCENT}% yurishi ANIQ bo'lganda LONG yoki SHORT ber\n"
+                               f"- Agar {TAKE_PROFIT_PERCENT}% yurish ko'rinmasa — HOLD ber")
+            action_choices = '"LONG" yoki "SHORT" yoki "HOLD"'
         prompt = f"""Sen professional Smart Money Futures trader. {symbol} uchun signal ber.
 
 MULTI-TIMEFRAME MA'LUMOT:
@@ -503,14 +518,13 @@ Smart Money tahlil: Liquidity, Supply/Demand, Order Flow, Market Structure.
 Size: {position_size} USDT | Leverage: {LEVERAGE}x | SL: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
 
 MUHIM QOIDA:
-- Faqat narx {TAKE_PROFIT_PERCENT}% yurishi ANIQ bo'lganda LONG yoki SHORT ber
-- Agar {TAKE_PROFIT_PERCENT}% yurish ko'rinmasa — HOLD ber
+{direction_rules}
 - Take profit = entry narxdan aynan {TAKE_PROFIT_PERCENT}% uzoqda bo'lsin
 - Confidence = shu {TAKE_PROFIT_PERCENT}% yurish bo'lishiga ishonch darajasi
 
 FAQAT JSON (O'zbek tilida), boshqa hech narsa yozmang:
 {{
-    "action": "LONG" yoki "SHORT" yoki "HOLD",
+    "action": {action_choices},
     "confidence": 0-100,
     "reason": "sabab",
     "entry_price": {market_data['current_price']},
@@ -599,7 +613,7 @@ def ask_gemini(prompt):
 SIGNAL_SCHEMA = {
     "type": "object",
     "properties": {
-        "action": {"type": "string", "enum": ["LONG", "SHORT", "HOLD"]},
+        "action": {"type": "string", "enum": [*OPEN_ACTIONS, "HOLD"]},
         "confidence": {"type": "integer"},
         "reason": {"type": "string"},
         "entry_price": {"type": "number"},
@@ -1158,7 +1172,7 @@ def analyze_and_open():
 
         logger.info(f"📊 {symbol}: {action} | {confidence:.0f}% | RSI 4h:{market_data['rsi_4h']:.1f} 1h:{market_data['rsi_1h']:.1f} 15m:{market_data['rsi_15m']:.1f}")
 
-        if action in ('LONG', 'SHORT') and confidence >= CONFIDENCE_THRESHOLD:
+        if action in OPEN_ACTIONS and confidence >= CONFIDENCE_THRESHOLD:
             analysis['action'] = action
             analysis['confidence'] = confidence
             if open_position(symbol, analysis, position_size, market_data['current_price']):
@@ -1474,7 +1488,7 @@ def startup_text(size_note, journal_note, commands_note):
 {'━' * 35}
 🔥 Har siklda TOP {TOP_N} volatile coin
 {size_note}
-🎯 LONG va SHORT signallar
+{'📉 Faqat SHORT signallar (LONG ochilmaydi)' if ONLY_SHORT else '🎯 LONG va SHORT signallar'}
 ⏰ Bo'sh slot bo'lsa har {ANALYSIS_INTERVAL_MIN} daqiqada tahlil (pozitsiya yopilsa — darhol)
 🧠 AI: {AI_NAME} ({AI_MODEL}) | chegarasi: kuniga {MAX_AI_CALLS_PER_DAY} ta chaqiruv
 💪 Min confidence: {CONFIDENCE_THRESHOLD}%

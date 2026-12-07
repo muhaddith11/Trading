@@ -37,6 +37,15 @@ if [ -f /etc/mtrade-claude.env ]; then
   sudo systemctl enable -q mtrade-claude
   sudo systemctl restart mtrade-claude
 fi
+# Gemini (faqat SHORT) bilan yonma-yon sinov: /etc/mtrade-gemini.env bo'lsa uchinchi bot ham ishga tushadi
+if [ -f /etc/mtrade-gemini.env ]; then
+  sudo chmod 600 /etc/mtrade-gemini.env
+  sudo cp "$APP/deploy/mtrade-gemini.service" /etc/systemd/system/mtrade-gemini.service
+  sudo systemctl daemon-reload
+  sudo systemctl enable -q mtrade-gemini
+  sudo systemctl restart mtrade-gemini
+fi
 sleep 5
 systemctl --no-pager --lines=15 status mtrade || true
 if [ -f /etc/mtrade-claude.env ]; then systemctl --no-pager --lines=15 status mtrade-claude || true; fi
+if [ -f /etc/mtrade-gemini.env ]; then systemctl --no-pager --lines=15 status mtrade-gemini || true; fi
