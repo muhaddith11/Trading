@@ -45,7 +45,19 @@ if [ -f /etc/mtrade-gemini.env ]; then
   sudo systemctl enable -q mtrade-gemini
   sudo systemctl restart mtrade-gemini
 fi
+# AI model boti (gradient boosting, faqat SHORT): /etc/mtrade-model.env va model fayli bo'lsa to'rtinchi bot
+if [ -f /etc/mtrade-model.env ]; then
+  sudo chmod 600 /etc/mtrade-model.env
+  if [ ! -f "$DATA/short_model.pkl" ] && [ -f "$DATA/train_data.npz" ]; then
+    "$APP/.venv/bin/python" "$APP/train_short_model.py" "$DATA/train_data.npz" "$DATA/short_model.pkl"
+  fi
+  sudo cp "$APP/deploy/mtrade-model.service" /etc/systemd/system/mtrade-model.service
+  sudo systemctl daemon-reload
+  sudo systemctl enable -q mtrade-model
+  sudo systemctl restart mtrade-model
+fi
 sleep 5
 systemctl --no-pager --lines=15 status mtrade || true
 if [ -f /etc/mtrade-claude.env ]; then systemctl --no-pager --lines=15 status mtrade-claude || true; fi
 if [ -f /etc/mtrade-gemini.env ]; then systemctl --no-pager --lines=15 status mtrade-gemini || true; fi
+if [ -f /etc/mtrade-model.env ]; then systemctl --no-pager --lines=15 status mtrade-model || true; fi

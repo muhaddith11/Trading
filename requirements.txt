@@ -1,3 +1,5 @@
 python-binance==1.0.17
 requests==2.31.0
 anthropic==2.16.0
+numpy==2.4.4
+scikit-learn==1.9.1

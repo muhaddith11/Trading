@@ -39,7 +39,12 @@ if AI_PROVIDER == 'qoida':
 # 2025-11..2026-11): sakrayotgan coinda soat boshigacha oxirgi 5 daqiqada bozor narxidagi xarid/sotuv
 # hajmi nisbati ≤ 0.743 bo'lsa (sotuvchilar ustun), SHORT 3% stop / 10% maqsad bilan 27–30% hollarda
 # yutgan; tasodifiy SHORT 23–24%, LONG esa hech bir davrda ishlamagan.
-RULE_MODE = AI_PROVIDER == 'rule'
+# AI model rejimi (AI_PROVIDER=model): qoida botidek har 2 soatda TOP 20, faqat SHORT, lekin qarorni tarixdan
+# o'zi o'rgangan model (gradient boosting, train_short_model.py) qiladi: TP stopdan oldin urilish ehtimoli
+# o'qitish ma'lumotidagi eng yaxshi 5% chegarasidan yuqori bo'lsa SHORT. Tadqiqot (trading-backtest/model_check.py):
+# 2025-11..2026-08 da o'qitilib, ko'rilmagan 2026-09..11 da 36.3% yutish, bir savdo +3.44% marjaga, kuniga ~7 savdo.
+MODEL_MODE = AI_PROVIDER == 'model'
+RULE_MODE = AI_PROVIDER in ('rule', 'model')     # 2 soatlik nuqtalar, faqat SHORT, AI chaqirilmaydi
 TAKER_EDGE = float(os.environ.get('TAKER_EDGE', '0.743'))
 RULE_EVERY_HOURS = 2       # tekshiruv nuqtalari: 00, 02, 04 … UTC (tadqiqotdagidek)
 RULE_WAIT_MIN = 10         # 5 daqiqalik sham kechiksa, nuqtadan keyin shuncha daqiqagacha qayta so'raladi
@@ -53,7 +58,8 @@ RULE_HISTORY_PCT = 28      # Gemini'ga beriladigan tarixiy asos (shu qoida bilan
 # Qoida botiga Gemini ikkinchi fikr beradi (GEMINI_API_KEYS bo'lsa; RULE_GEMINI=0 — o'chiq).
 # GEMINI_FILTER=0 (standart): fikr faqat yoziladi, savdo baribir ochiladi — 2–3 haftada Gemini foyda
 # beradimi, solishtirib ko'rish uchun. GEMINI_FILTER=1: Gemini «KIRMA» desa savdo ochilmaydi.
-RULE_GEMINI = RULE_MODE and bool(GEMINI_API_KEYS) and os.environ.get('RULE_GEMINI', '1').strip() != '0'
+RULE_GEMINI = (AI_PROVIDER == 'rule' and bool(GEMINI_API_KEYS)
+               and os.environ.get('RULE_GEMINI', '1').strip() != '0')
 GEMINI_FILTER = RULE_GEMINI and os.environ.get('GEMINI_FILTER', '0').strip() == '1'
 GEMINI_DIGEST_HOURS = float(os.environ.get('GEMINI_DIGEST_HOURS', '5'))   # Gemini fikrlari xabari shuncha soatda bir
 # Bozor filtri (2026-12-07 tadqiqoti, trading-backtest/market_state.py: ~14 ming qoida signali, 3 davr).
@@ -61,9 +67,12 @@ GEMINI_DIGEST_HOURS = float(os.environ.get('GEMINI_DIGEST_HOURS', '5'))   # Gemi
 # ko'tariladi). Faqat BTC 24 soatda ko'tarilganda ochilsa, bir savdoning o'rtacha natijasi (marjaga, 4x)
 # uchala davrda ham oshgan: +1.94→+2.80%, +2.34→+3.55%, +0.65→+1.03%; savdolar soni ~yarmiga tushadi.
 # MARKET_FILTER=0 — filtr o'chiq; MARKET_BTC24_MIN — chegara, % (standart 0: BTC ko'tarilgan bo'lsa).
-MARKET_FILTER = RULE_MODE and os.environ.get('MARKET_FILTER', '1').strip() != '0'
+MARKET_FILTER = AI_PROVIDER == 'rule' and os.environ.get('MARKET_FILTER', '1').strip() != '0'
 MARKET_BTC24_MIN = float(os.environ.get('MARKET_BTC24_MIN', '0'))
-AI_MODEL ={'gemini': GEMINI_MODEL, 'claude': CLAUDE_MODEL}.get(AI_PROVIDER, f"xarid/sotuv ≤ {TAKER_EDGE}")
+MODEL_PATH = os.environ.get('MODEL_PATH', 'short_model.pkl')
+MODEL_HISTORY_WIN = "30–32%"   # ko'rilmagan davrlarda (2025-11..2026-04, 2026-09..11), jonli nisbat bilan; har savdo −0.8% va +1.1% — foyda isbotlanmagan (trading-backtest/NATIJALAR_7.md)
+AI_MODEL = {'gemini': GEMINI_MODEL, 'claude': CLAUDE_MODEL, 'model': "gradient boosting"}.get(
+    AI_PROVIDER, f"xarid/sotuv ≤ {TAKER_EDGE}")
 
 
 def _claude_name(model):
@@ -73,7 +82,7 @@ def _claude_name(model):
     return "Claude"
 
 
-AI_NAME = {'gemini': 'Gemini', 'rule': 'SHORT qoidasi'}.get(AI_PROVIDER) or _claude_name(CLAUDE_MODEL)
+AI_NAME = {'gemini': 'Gemini', 'rule': 'SHORT qoidasi', 'model': 'AI model'}.get(AI_PROVIDER) or _claude_name(CLAUDE_MODEL)
 # ONLY_SHORT=1 (AI botlarida): AI faqat SHORT yoki HOLD bera oladi, LONG ochilmaydi
 # (tadqiqotda LONG hech bir davrda ishlamagan). Qoida boti baribir faqat SHORT ochadi.
 ONLY_SHORT = not RULE_MODE and os.environ.get('ONLY_SHORT', '0').strip() == '1'
@@ -131,9 +140,20 @@ JOURNAL_FIELDS = ["id", "ochilgan_utc", "coin", "yonalish", "ishonch", "kirish",
                   "stop_ijro_taxminiy", "gemini_qaror", "gemini_ehtimol", "gemini_sabab", "btc_24soat_foiz"]
 JOURNAL_LOCK = threading.Lock()
 
-if AI_PROVIDER not in ('gemini', 'claude', 'rule'):
-    logger.error(f"❌ AI_PROVIDER noto'g'ri: {AI_PROVIDER!r} (gemini, claude yoki rule bo'lishi kerak)")
+if AI_PROVIDER not in ('gemini', 'claude', 'rule', 'model'):
+    logger.error(f"❌ AI_PROVIDER noto'g'ri: {AI_PROVIDER!r} (gemini, claude, rule yoki model bo'lishi kerak)")
     exit(1)
+# AI model: {'model', 'features', 'threshold', 'trained_utc', 'period', 'n', 'sklearn'} (train_short_model.py)
+SHORT_MODEL = None
+if MODEL_MODE:
+    try:
+        import pickle
+        import numpy as np
+        with open(MODEL_PATH, 'rb') as _f:
+            SHORT_MODEL = pickle.load(_f)
+    except Exception as e:
+        logger.error(f"❌ Model fayli o'qilmadi ({MODEL_PATH}): {e}")
+        exit(1)
 _AI_KEY_VAR = {'gemini': 'GEMINI_API_KEYS', 'claude': 'CLAUDE_API_KEY'}.get(AI_PROVIDER)
 _AI_KEY = {'gemini': GEMINI_API_KEYS, 'claude': CLAUDE_API_KEY}.get(AI_PROVIDER, True)   # qoida rejimiga kalit kerak emas
 if not all([TELEGRAM_TOKEN, CHAT_ID]) or not _AI_KEY:
@@ -750,7 +770,12 @@ def open_position(symbol, analysis, position_size, fallback_price, price=None):
     save_journal()
 
     emoji = "🔴" if action == "SHORT" else "🟢"
-    if position.get('taker_ratio') is not None:
+    if MODEL_MODE:
+        signal_line = (f"🧠 AI model: maqsadga yetish ehtimoli {position['confidence']:.0f}% "
+                       f"(chegara {SHORT_MODEL['threshold'] * 100:.0f}%, odatda ~23%)")
+        if position.get('taker_ratio') is not None:
+            signal_line += f"\n📉 Xarid/sotuv (oxirgi 5 daq): {position['taker_ratio']:.3f}"
+    elif position.get('taker_ratio') is not None:
         signal_line = f"📉 Xarid/sotuv (oxirgi 5 daq): {position['taker_ratio']:.3f} ≤ {TAKER_EDGE}"
         if position.get('btc24') is not None:
             signal_line += f"\n🌍 BTC oxirgi 24 soatda: {position['btc24']:+.2f}%"
@@ -1087,7 +1112,11 @@ def journal_report():
     for name, trades in compare_trades():
         parts.append(ai_report(name, trades) if trades is not None
                      else f"📒 <b>{html.escape(name, quote=False)} sinovi</b>\nHali birorta signal yo'q.")
-    history = f"\n• Tarixda SHORT qoidasi (2025-11..2026-11): {RULE_HISTORY_WIN}" if RULE_MODE else ""
+    history = ""
+    if MODEL_MODE:
+        history = f"\n• Tarixda AI model (ko'rilmagan davrlar): {MODEL_HISTORY_WIN}, foyda isbotlanmagan"
+    elif RULE_MODE:
+        history = f"\n• Tarixda SHORT qoidasi (2025-11..2026-11): {RULE_HISTORY_WIN}"
     return "\n\n".join(parts) + f"""
 {'━' * 30}
 Taqqoslash uchun:
@@ -1211,7 +1240,7 @@ def next_rule_slot_text(now):
 
 # ulanishlar qayta ishlatiladi (har so'rovda yangi TLS ulanish ~0.3 s oladi)
 _KLINES_HTTP = requests.Session()
-_KLINES_HTTP.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=10))
+_KLINES_HTTP.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=20))   # AI model: 20 ta parallel
 
 
 def taker_ratio(symbol, slot_ms):
@@ -1279,6 +1308,91 @@ def market_line():
             "(tarixda BTC tushgan paytda SHORT yomon ishlagan)")
 
 
+# ─── AI MODEL (AI_PROVIDER=model) ───────────────────────────────────────────────
+MODEL_HOURS = 200   # soatlik shamlar: 168 soatlik o'rtacha hajm + 24 + zaxira
+
+
+def model_history(symbol, slot_ms):
+    """Nuqtagacha yopilgan soatlik shamlar (soatlik to'rda, yo'q soat — NaN) va oxirgi 3 ta funding stavkasi.
+    Shamlar to'liq bo'lmasa (oxirgi yopilgan soat yo'q) None."""
+    r = _KLINES_HTTP.get("https://fapi.binance.com/fapi/v1/klines",
+                         params={"symbol": symbol, "interval": "1h", "endTime": slot_ms - 1, "limit": MODEL_HOURS},
+                         timeout=10)
+    r.raise_for_status()
+    rows = r.json()
+    if not rows or int(rows[-1][0]) != slot_ms - 3_600_000:
+        return None
+    base = slot_ms - MODEL_HOURS * 3_600_000
+    k = np.full((MODEL_HOURS, 5), np.nan)       # high, low, close, quote hajm, taker xarid quote hajm
+    for row in rows:
+        i = (int(row[0]) - base) // 3_600_000
+        if 0 <= i < MODEL_HOURS:
+            k[i] = [float(row[2]), float(row[3]), float(row[4]), float(row[7]), float(row[10])]
+    f = _KLINES_HTTP.get("https://fapi.binance.com/fapi/v1/fundingRate",
+                         params={"symbol": symbol, "endTime": slot_ms, "limit": 3}, timeout=10)
+    f.raise_for_status()
+    rates = [float(x['fundingRate']) for x in sorted(f.json(), key=lambda x: int(x['fundingTime']))
+             if int(x['fundingTime']) <= slot_ms]
+    return {"k": k, "funding": rates}
+
+
+def _model_history_or_none(symbol, slot_ms):
+    try:
+        return model_history(symbol, slot_ms)
+    except Exception as e:
+        logger.error(f"❌ {symbol} model ma'lumotini olib bo'lmadi: {e}")
+        return None
+
+
+def _nanmean(a):
+    a = a[~np.isnan(a)]
+    return float(a.mean()) if len(a) else np.nan
+
+
+def model_features(hist, taker_ls, slot_ms):
+    """Tadqiqotdagi (trading-backtest/build_events.py) belgilar — aynan o'sha formulalar bilan.
+    h — nuqtada yopilgan oxirgi soat (shamning ochilishi nuqtadan 1 soat oldin), narx C[h] = nuqtadagi narx."""
+    H, L, C, Q, TB = (hist['k'][:, j] for j in range(5))
+    h = MODEL_HOURS - 1
+    ch = lambda n: C[h] / C[h - n] - 1
+    ret1 = np.r_[np.nan, C[1:] / C[:-1] - 1]
+    w = slice(h - 23, h + 1)
+    hi24 = np.nanmax(H[w]) if not np.isnan(H[w]).all() else np.nan
+    lo24 = np.nanmin(L[w]) if not np.isnan(L[w]).all() else np.nan
+    r24 = ret1[w][~np.isnan(ret1[w])]
+    v24 = Q[w].sum() if not np.isnan(Q[w]).any() else np.nan            # rolling(24, min_periods=24)
+    q4, tb4 = Q[h - 3:h + 1], TB[h - 3:h + 1]
+    rates = hist['funding']
+    return {
+        "ch1": ch(1), "ch4": ch(4), "ch24": ch(24), "ch72": ch(72),
+        "range_pos": (C[h] - lo24) / (hi24 - lo24) if hi24 > lo24 else np.nan,
+        "from_high": C[h] / hi24 - 1,
+        "volat24": float(r24.std(ddof=1)) if len(r24) > 1 else np.nan,
+        "log_vol24": np.log10(v24) if v24 > 0 else np.nan,
+        "vol_spike1": Q[h] / _nanmean(Q[h - 168:h]),
+        "vol_spike24": v24 / (_nanmean(Q[h - 168:h - 23]) * 24),
+        "taker1": TB[h] / Q[h] if Q[h] > 0 else np.nan,
+        "taker4": np.nansum(tb4) / np.nansum(q4) if np.nansum(q4) > 0 else np.nan,
+        "funding": rates[-1] if rates else np.nan,
+        "funding3": float(np.mean(rates[-3:])) if rates else np.nan,
+        "hour": datetime.fromtimestamp(slot_ms / 1000, timezone.utc).hour,
+        "taker_ls": taker_ls if taker_ls is not None else np.nan,
+    }
+
+
+def model_score(features):
+    """Modelga ko'ra SHORT maqsadga (−10%) stopdan (+3%) oldin yetish ehtimoli, 0–1"""
+    x = np.array([[features[name] for name in SHORT_MODEL['features']]], dtype=float)
+    x[~np.isfinite(x)] = np.nan
+    return float(SHORT_MODEL['model'].predict_proba(x)[0, 1])
+
+
+def model_line():
+    m = SHORT_MODEL
+    return (f"🧠 Qarorni AI model qiladi (gradient boosting, {m['period']} dagi {m['n']:,} holatdan o'rgangan): "
+            f"maqsadga yetish ehtimoli ≥ {m['threshold'] * 100:.0f}% bo'lsa SHORT (eng ishonchli ~5%)")
+
+
 def loop_sleep_seconds(now=None):
     """Asosiy sikl pauzasi. Qoida botida nuqtaga aniq uyg'onadi (nuqtadan RULE_SLOT_DELAY_SEC keyin),
     sham hali yopilmagan coinlar bo'lsa tezroq qayta so'raydi; qolgan vaqtda — 60 s.
@@ -1328,23 +1442,38 @@ def rule_scan(now=None):
     # kirish narxi har soniyada muhim: nisbatlar bir vaqtda so'raladi, narxlar bitta so'rovda olinadi
     todo = [s for s in RULE_PENDING if s not in ACTIVE_POSITIONS]
     need_btc = MARKET_FILTER and RULE_MARKET.get('slot') != slot
-    with ThreadPoolExecutor(max_workers=10) as ex:
+    with ThreadPoolExecutor(max_workers=20 if MODEL_MODE else 10) as ex:
         btc_job = ex.submit(_btc24_or_none, slot) if need_btc else None    # nisbatlar bilan bir vaqtda
+        hist_jobs = {s: ex.submit(_model_history_or_none, s, slot) for s in todo} if MODEL_MODE else {}
         got = dict(zip(todo, ex.map(lambda s: _ratio_or_none(s, slot), todo)))
         btc24 = btc_job.result() if btc_job else None
+        hists = {s: job.result() for s, job in hist_jobs.items()}
     if need_btc:
         if btc24 is None:
             logger.warning("⚠️ BTC ma'lumoti yo'q — bu safar bozor filtrisiz")
         else:
             RULE_MARKET.update(slot=slot, btc24=btc24)
     market_ok = market_allows_short(slot)
+    scores = {}                     # AI model: coin → maqsadga yetish ehtimoli (0–1)
+    if MODEL_MODE:
+        for s in todo:
+            if got.get(s) is None or hists.get(s) is None:
+                continue
+            try:
+                scores[s] = model_score(model_features(hists[s], got[s], slot))
+            except Exception as e:
+                logger.error(f"❌ {s} model bahosi xatosi: {e}")
     try:
         prices = {p['symbol']: float(p['price']) for p in client.futures_symbol_ticker()}
     except Exception as e:
         logger.warning(f"⚠️ Narxlarni birdan olib bo'lmadi, har biri alohida olinadi: {e}")
         prices = {}
     delay = time.time() - slot / 1000
-    if any(v is not None and v <= TAKER_EDGE for v in got.values()):
+    if MODEL_MODE:
+        any_signal = any(p >= SHORT_MODEL['threshold'] for p in scores.values())
+    else:
+        any_signal = any(v is not None and v <= TAKER_EDGE for v in got.values())
+    if any_signal:
         logger.info(f"⏱ Kirish narxi nuqtadan {delay:.1f} s keyin olindi")
 
     waiting, ratios, opinions, opened, blocked = [], [], [], [], []
@@ -1355,17 +1484,27 @@ def rule_scan(now=None):
         if symbol in ACTIVE_POSITIONS or len(ACTIVE_POSITIONS) >= MAX_POSITIONS:
             continue
         ratio = got.get(symbol)
-        if ratio is None:
+        if ratio is None or (MODEL_MODE and symbol not in scores):
             waiting.append(symbol)    # keyingi daqiqada qayta so'raladi
             continue
-        ratios.append(f"{symbol} {ratio:.2f}")
-        if ratio <= TAKER_EDGE:
+        if MODEL_MODE:
+            prob = scores[symbol]
+            ratios.append(f"{symbol} {prob * 100:.0f}%")
+            want = prob >= SHORT_MODEL['threshold']
+            reason = (f"AI model: maqsadga yetish ehtimoli {prob * 100:.1f}% "
+                      f"(chegara {SHORT_MODEL['threshold'] * 100:.1f}%)")
+        else:
+            prob = None
+            ratios.append(f"{symbol} {ratio:.2f}")
+            want = ratio <= TAKER_EDGE
+            reason = f"Sotuvchilar ustun: oxirgi 5 daqiqada xarid/sotuv = {ratio:.3f} (chegara {TAKER_EDGE})"
+        if want:
             if not market_ok:
                 blocked.append(symbol)      # bozor filtri: BTC 24 soatda tushgan — SHORT ochilmaydi
                 continue
             signal = {
-                "action": "SHORT", "confidence": 0, "taker_ratio": ratio, "btc24": btc_now,
-                "reason": f"Sotuvchilar ustun: oxirgi 5 daqiqada xarid/sotuv = {ratio:.3f} (chegara {TAKER_EDGE})",
+                "action": "SHORT", "confidence": prob * 100 if prob is not None else 0,
+                "taker_ratio": ratio, "btc24": btc_now, "reason": reason,
             }
             if GEMINI_FILTER:
                 # filtr rejimi: avval Gemini so'raladi; javob bo'lmasa qoida o'zi qaror qiladi
@@ -1379,7 +1518,9 @@ def rule_scan(now=None):
             if open_position(symbol, signal, position_size, None, price=prices.get(symbol)):
                 opened.append(symbol)
     RULE_PENDING = waiting
-    if ratios:
+    if ratios and MODEL_MODE:
+        logger.info(f"🧠 Model ehtimoli (chegara {SHORT_MODEL['threshold'] * 100:.0f}%): {', '.join(ratios)}")
+    elif ratios:
         logger.info(f"📊 Xarid/sotuv (chegara {TAKER_EDGE}): {', '.join(ratios)}"
                     + (f" | BTC 24 soatda {btc_now:+.2f}%" if btc_now is not None else ""))
     if blocked:
@@ -1539,6 +1680,20 @@ def rule_ai_line():
 
 
 def startup_text(size_note, journal_note, commands_note):
+    if MODEL_MODE:
+        return f"""
+🚀 <b>AI model boti ishga tushdi!</b>
+{'━' * 35}
+🔥 Har {RULE_EVERY_HOURS} soatda (00, 02, 04 … UTC) TOP {TOP_N} sakrayotgan coin tekshiriladi
+{model_line()}
+📉 Faqat SHORT; har coin uchun 16 ta belgi: narx o'zgarishi, hajm, xarid/sotuv, funding, soat
+{size_note}
+🛑 Stop Loss: {STOP_LOSS_PERCENT}% | TP: {TAKE_PROFIT_PERCENT}%
+📊 Tarixda (model ko'rmagan davrlarda) {MODEL_HISTORY_WIN} yutgan, lekin foyda isbotlanmagan (har savdo −0.8% … +1.1%) — bu sinov
+⏰ Keyingi tekshiruv: {next_rule_slot_text(datetime.now(timezone.utc))}
+{journal_note}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+{commands_note}"""
     if RULE_MODE:
         return f"""
 🚀 <b>SHORT qoidasi boti ishga tushdi!</b>
@@ -1571,7 +1726,11 @@ def startup_text(size_note, journal_note, commands_note):
 
 
 def trading_loop():
-    if RULE_MODE:
+    if MODEL_MODE:
+        logger.info(f"🚀 AI model boti ishga tushdi: har {RULE_EVERY_HOURS} soatda TOP {TOP_N}, model ehtimoli ≥ "
+                    f"{SHORT_MODEL['threshold'] * 100:.1f}% → SHORT | {LEVERAGE}x | SL {STOP_LOSS_PERCENT}% "
+                    f"TP {TAKE_PROFIT_PERCENT}% | o'qitilgan: {SHORT_MODEL.get('trained_utc', '?')}")
+    elif RULE_MODE:
         logger.info(f"🚀 SHORT qoidasi boti ishga tushdi: har {RULE_EVERY_HOURS} soatda TOP {TOP_N}, "
                     f"xarid/sotuv ≤ {TAKER_EDGE} → SHORT | {LEVERAGE}x | SL {STOP_LOSS_PERCENT}% TP {TAKE_PROFIT_PERCENT}%")
     else:
