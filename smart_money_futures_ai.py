@@ -119,6 +119,10 @@ BALANCE_PERCENT = 0.25  # Har savdoga balansning 25%
 # (tadqiqotdagidek), faqat bitta coinga ikkinchi marta kirilmaydi
 MAX_POSITIONS = int(os.environ.get('MAX_POSITIONS') or ('100' if RULE_MODE else '2'))
 
+# Stopga urilgan coinga shuncha soat qayta kirilmaydi (0 — o'chiq). AI oldingi savdoni eslamaydi: stopdan keyin
+# darhol qayta so'ralsa, raqamlar deyarli o'zgarmagani uchun yana SHORT deydi (2026-12-09: EDEN'ga 7 daqiqada 4 marta)
+SL_COOLDOWN_HOURS = float(os.environ.get('SL_COOLDOWN_HOURS') or '0')
+
 # AI chaqiruvlarini cheklash (muhit o'zgaruvchilari orqali o'zgartirsa bo'ladi)
 ANALYSIS_INTERVAL_MIN = int(os.environ.get('ANALYSIS_INTERVAL_MIN', '120'))       # bo'sh slot bo'lsa ham, tahlillar orasida kamida shuncha daqiqa
 MAX_AI_CALLS_PER_DAY = int(os.environ.get('MAX_AI_CALLS_PER_DAY') or os.environ.get('MAX_CLAUDE_CALLS_PER_DAY') or '300')  # kunlik chegara (UTC kun)
@@ -1174,6 +1178,21 @@ def send_daily_report():
 
 # ─── MAIN LOOP ────────────────────────────────────────────────────────────────
 
+def in_sl_cooldown(symbol, now=None):
+    """Shu coin oxirgi SL_COOLDOWN_HOURS soat ichida stopga urilganmi (jurnaldan tiklangan savdolar ham hisob)"""
+    if SL_COOLDOWN_HOURS <= 0:
+        return False
+    since = (now or datetime.utcnow()) - timedelta(hours=SL_COOLDOWN_HOURS)
+    for t in TRADES:
+        if t.get('symbol') == symbol and t.get('outcome') == 'SL' and t.get('closed_at'):
+            try:
+                if datetime.fromisoformat(t['closed_at'][:19]) >= since:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
 def analyze_and_open():
     """Bo'sh slotlar uchun yangi pozitsiya izlash"""
     global LAST_ANALYSIS_TIME
@@ -1199,6 +1218,9 @@ def analyze_and_open():
         if not BOT_RUNNING or opened >= needed:
             break
         if symbol in ACTIVE_POSITIONS:
+            continue
+        if in_sl_cooldown(symbol):   # AI so'rovi ham sarflanmaydi
+            logger.info(f"⏸ {symbol}: oxirgi {SL_COOLDOWN_HOURS:g} soatda stop bo'lgan — o'tkazib yuborildi")
             continue
         if not ai_budget_ok():
             break  # kunlik chegara tugadi yoki kredit pauzasi
@@ -1742,6 +1764,8 @@ def trading_loop():
         logger.info(f"📋 Har siklda TOP {TOP_N} volatile coin tahlil qilinadi")
         logger.info(f"💰 Har savdoga: bo'sh balansning {BALANCE_PERCENT * 100:.0f}% | {LEVERAGE}x | Min confidence: {CONFIDENCE_THRESHOLD}%")
         logger.info(f"⏰ Tahlil oralig'i: {ANALYSIS_INTERVAL_MIN} daqiqa | {AI_NAME} ({AI_MODEL}) chegarasi: kuniga {MAX_AI_CALLS_PER_DAY} ta")
+        if SL_COOLDOWN_HOURS > 0:
+            logger.info(f"⏸ Stopdan keyin o'sha coinga {SL_COOLDOWN_HOURS:g} soat qayta kirilmaydi")
 
     total, still_open = load_journal()
     logger.info(f"📒 Jurnal: {JOURNAL_PATH} | tiklandi: {total} ta savdo, ochiq: {still_open}")
