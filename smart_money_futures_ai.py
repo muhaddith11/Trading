@@ -129,7 +129,6 @@ AI_MIN_INTERVAL_SEC = float(os.environ.get('AI_MIN_INTERVAL_SEC', '7' if AI_PROV
 # AI sinovi: har bir signal va natijasi jurnalga (CSV) yoziladi.
 # Fayl doimiy diskda tursa (JOURNAL_PATH yoki Railway Volume), bot qayta ishga tushganda yo'qolmaydi.
 FEE_RATE = 0.0005          # Binance taker komissiyasi: kirishda va chiqishda
-BASELINE_WIN_PCT = 22.8    # backtest (2026-05..10): tasodifiy tanlovda maqsad stopdan oldin urilish ulushi, %
 BREAKEVEN_WIN_PCT = (STOP_LOSS_PERCENT + 200 * FEE_RATE) / (TAKE_PROFIT_PERCENT + STOP_LOSS_PERCENT) * 100  # ≈23.8
 MIN_SAMPLE = 100           # xulosa qilish uchun kamida shuncha yopilgan savdo
 _VOLUME_DIR = os.environ.get('RAILWAY_VOLUME_MOUNT_PATH')   # Railway Volume ulansa o'zi qo'yadi
@@ -1060,6 +1059,19 @@ def wilson(wins, n, z=1.96):
     return (c - h) * 100, (c + h) * 100
 
 
+def trades_breakeven(trades):
+    """Savdolarning o'z stop/maqsadidan zarar qilmaslik uchun kerakli yutish ulushi, %.
+    Har jurnal o'z chegarasi bilan baholanadi (3% stopda ~24%, 20% stopda ~67%)."""
+    vals = []
+    for t in trades:
+        e = t.get('entry_price')
+        if e and t.get('stop_loss') and t.get('take_profit'):
+            sl, tp = abs(t['stop_loss'] / e - 1) * 100, abs(t['take_profit'] / e - 1) * 100
+            if sl + tp > 0:
+                vals.append((sl + 200 * FEE_RATE) / (tp + sl) * 100)
+    return sum(vals) / len(vals) if vals else BREAKEVEN_WIN_PCT
+
+
 def ai_report(name, trades):
     """Bitta AI sinovining natijasi va xulosasi"""
     closed = [t for t in trades if t.get('outcome') in ('TP', 'SL')]
@@ -1076,14 +1088,15 @@ def ai_report(name, trades):
     share = wins / n * 100
     lo, hi = wilson(wins, n)
     money10 = sum(t['result_margin_pct'] for t in closed) / 100 * 10   # har savdoga 10$ marja
+    be = trades_breakeven(closed)
 
     if n < MIN_SAMPLE:
         verdict = f"⏳ Hali erta: {n}/{MIN_SAMPLE} — xulosaga kamida {MIN_SAMPLE} ta savdo kerak."
-    elif lo > BREAKEVEN_WIN_PCT:
+    elif lo > be:
         verdict = f"✅ {name} tasodifiy tanlovdan aniq yaxshi — davom ettirishga arziydi."
-    elif hi < BREAKEVEN_WIN_PCT or (n >= 2 * MIN_SAMPLE and share < BREAKEVEN_WIN_PCT):
+    elif hi < be or (n >= 2 * MIN_SAMPLE and share < be):
         verdict = f"❌ {name} foyda keltirmayapti — haqiqiy pul qo'yilmasin, botni to'xtatish ma'qul."
-    elif share < BREAKEVEN_WIN_PCT:
+    elif share < be:
         verdict = "⚠️ Hozircha zararda. Aniq bilish uchun yana kuting."
     else:
         verdict = "🟡 Zararsizlikdan biroz yuqori, lekin hali aniq emas — yana kuting."
@@ -1106,6 +1119,7 @@ def ai_report(name, trades):
     return head + f"""Yopilgan savdolar: {n} (ochiq: {open_n})
 ✅ Yutdi: {wins}   ❌ Yutqazdi: {n - wins}
 🎯 Yutish ulushi: {share:.1f}% (taxminan {lo:.0f}–{hi:.0f}% oralig'ida)
+⚖️ Zarar qilmaslik uchun kerak: {be:.1f}% (tasodifiy tanlov ham taxminan shuncha yutadi)
 💵 Har savdoga 10$ qo'yilganda jami: {money10:+.2f}$ (komissiya bilan){slip_text}
 {html.escape(verdict)}"""
 
@@ -1120,11 +1134,8 @@ def journal_report():
         history = f"\n• Tarixda AI model (ko'rilmagan davrlar): {MODEL_HISTORY_WIN}, foyda isbotlanmagan"
     elif RULE_MODE:
         history = f"\n• Tarixda SHORT qoidasi (2025-11..2026-11): {RULE_HISTORY_WIN} (tasodifiy bilan bir xil)"
-    return "\n\n".join(parts) + f"""
-{'━' * 30}
-Taqqoslash uchun:
-• Tasodifiy tanlovda: {BASELINE_WIN_PCT:.1f}%{history}
-• Zarar qilmaslik uchun kerak: {BREAKEVEN_WIN_PCT:.1f}%"""
+    footer = f"\n{'━' * 30}\nTaqqoslash uchun:{history}" if history else ""
+    return "\n\n".join(parts) + footer
 
 
 # ─── DAILY REPORT ─────────────────────────────────────────────────────────────
